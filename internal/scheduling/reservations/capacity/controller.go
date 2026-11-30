@@ -1121,6 +1121,14 @@ func (c *Reconciler) gcDriftedCRSlots(
 		return 0
 	}
 
+	// Pre-initialize the counter for every group being processed so the metric is visible
+	// at zero as soon as the GC flag is active, even when no slots are deleted this cycle.
+	if c.monitor != nil {
+		for groupName := range allowedByGroup {
+			c.monitor.InitDriftedCRSlotGCMetric(groupName, az)
+		}
+	}
+
 	deleted := 0
 	for i := range reservations {
 		res := &reservations[i]

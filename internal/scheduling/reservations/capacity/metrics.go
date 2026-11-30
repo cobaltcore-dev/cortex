@@ -121,6 +121,16 @@ func NewMonitor(c client.Client) Monitor {
 	}
 }
 
+// InitDriftedCRSlotGCMetric registers the GC counter at zero for the given labels so the
+// metric is visible in Prometheus as soon as the GC flag is active, even when no slots
+// are deleted in a cycle.
+func (m *Monitor) InitDriftedCRSlotGCMetric(flavorGroup, az string) {
+	m.driftedCRSlotsGCd.With(prometheus.Labels{
+		"flavor_group": flavorGroup,
+		"az":           az,
+	}).Add(0)
+}
+
 // RecordDriftedCRSlotGCd increments the counter for GC-deleted drifted CR reservation slots.
 func (m *Monitor) RecordDriftedCRSlotGCd(flavorGroup, az string) {
 	m.driftedCRSlotsGCd.With(prometheus.Labels{
