@@ -408,8 +408,8 @@ spec:
       # Boost matching committed-resource reservation hosts substantially above the
       # bounded (~[-1, 1]) contribution of the balancing/size weighers, so a VM lands
       # on its pre-existing reservation unless no reserved host is a candidate. Stays
-      # well below weigher_failover_host's 1e6 hard-override, so balancing still breaks
-      # ties among equally-reserved hosts.
+      # well below weigher_failover_host's 1e6 hard-override.
+      # Balancing still breaks ties among equally-reserved hosts.
       multiplier: 10.0
       description: |
         This weigher boosts hosts that have a ready CommittedResourceReservation
