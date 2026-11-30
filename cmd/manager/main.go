@@ -655,6 +655,7 @@ func main() {
 		}
 
 		crControllerConf := commitmentsConfig.CommittedResourceController
+		crControllerConf.FlavorGroupResourceConfig = commitmentsConfig.API.FlavorGroupResourceConfig
 
 		crControllerMonitor := commitments.NewCRControllerMonitor(multiclusterClient)
 		metrics.Registry.MustRegister(&crControllerMonitor)

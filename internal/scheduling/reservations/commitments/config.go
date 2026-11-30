@@ -12,6 +12,15 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
+const (
+	// CapacityModeReservationSlots is the default capacity mode: RAM commitments are backed by
+	// Reservation CRD slot creation. This is equivalent to the absent/zero-value field.
+	CapacityModeReservationSlots = "reservationSlots"
+	// CapacityModeGlobalArithmetic skips slot creation; instead the controller checks headroom
+	// arithmetically against FlavorGroupCapacity CRD totals (same logic as cores).
+	CapacityModeGlobalArithmetic = "globalArithmetic"
+)
+
 // Config aggregates configuration for all commitments components.
 // Each controller and the API have their own sub-struct so that unrelated
 // fields are never visible to the wrong component.
@@ -119,6 +128,10 @@ type CommittedResourceControllerConfig struct {
 	// NoHostsFoundTTL is how long a slot can remain unplaced before it is deleted,
 	// allowing PAYG VM remapping and re-sizing to be retried. A zero value disables TTL expiry.
 	NoHostsFoundTTL metav1.Duration `json:"noHostsFoundTTL,omitempty"`
+
+	// FlavorGroupResourceConfig maps flavor group IDs to resource flag configs; "*" acts as catch-all.
+	// Not read from JSON — populated by the caller in main.go from the shared APIConfig.
+	FlavorGroupResourceConfig map[string]FlavorGroupResourcesConfig
 }
 
 // ResourceTypeConfig holds per-resource flags for a single resource type within a flavor group.
@@ -140,6 +153,11 @@ type RAMResourceTypeConfig struct {
 	// Variable-ratio groups set this to 1 (1 unit = 1 GiB).
 	// Defaults to 1 if unset.
 	RAMUnitGiB uint64 `json:"ramUnitGiB,omitempty"`
+	// CapacityMode controls how RAM commitments are accepted.
+	// "reservationSlots" (default, also applies when empty): Reservation CRDs are created as normal.
+	// "globalArithmetic": skips slot creation; headroom is checked arithmetically against
+	// FlavorGroupCapacity CRD totals, the same way cores commitments are handled.
+	CapacityMode string `json:"capacityMode"`
 }
 
 // RAMUnitMiB returns the RAM unit in MiB (RAMUnitGiB × 1024), defaulting to 1024 if unset.

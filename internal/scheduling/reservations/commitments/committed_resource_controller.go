@@ -98,7 +98,7 @@ func (r *CommittedResourceController) reconcilePending(ctx context.Context, logg
 		"allowRejection", cr.Spec.AllowRejection,
 	)
 	if cr.Spec.ResourceType == v1alpha1.CommittedResourceTypeCores {
-		return r.reconcileCoresHeadroom(ctx, logger, cr)
+		return r.reconcileArithmeticHeadroom(ctx, cr)
 	}
 	// If this spec generation was already rejected, don't re-apply.
 	// Without this guard the controller oscillates: apply bad spec → delete reservations →
@@ -106,6 +106,13 @@ func (r *CommittedResourceController) reconcilePending(ctx context.Context, logg
 	if isRejectedForGeneration(cr) {
 		logger.V(1).Info("spec already rejected for current generation", "generation", cr.Generation)
 		return ctrl.Result{}, nil
+	}
+	// globalArithmetic mode: skip slot creation; use arithmetic headroom check instead.
+	if r.ramCapacityMode(cr) == CapacityModeGlobalArithmetic {
+		if err := r.deleteChildReservations(ctx, cr); err != nil {
+			return ctrl.Result{}, err
+		}
+		return r.reconcileArithmeticHeadroom(ctx, cr)
 	}
 	result, applyErr := r.applyReservationState(ctx, logger, cr)
 	if applyErr != nil {
@@ -187,13 +194,20 @@ func (r *CommittedResourceController) reconcileCommitted(ctx context.Context, lo
 		"allowRejection", cr.Spec.AllowRejection,
 	)
 	if cr.Spec.ResourceType == v1alpha1.CommittedResourceTypeCores {
-		return r.reconcileCoresHeadroom(ctx, logger, cr)
+		return r.reconcileArithmeticHeadroom(ctx, cr)
 	}
 	// If this spec generation was already rejected, maintain rollback state without re-applying.
 	// Without this guard the controller oscillates: apply bad spec → rollback →
 	// Reservation watch re-enqueues → apply bad spec again → loop.
 	if isRejectedForGeneration(cr) {
 		return r.handleRejectedGeneration(ctx, logger, cr)
+	}
+	// globalArithmetic mode: skip slot creation; use arithmetic headroom check instead.
+	if r.ramCapacityMode(cr) == CapacityModeGlobalArithmetic {
+		if err := r.deleteChildReservations(ctx, cr); err != nil {
+			return ctrl.Result{}, err
+		}
+		return r.reconcileArithmeticHeadroom(ctx, cr)
 	}
 	// Spec errors are permanent regardless of AllowRejection — a bad spec won't fix itself.
 	if _, err := FromCommittedResource(*cr); err != nil {
@@ -272,6 +286,12 @@ func (r *CommittedResourceController) reconcileCommitted(ctx context.Context, lo
 // spec and checks child slots. On success, calls setAccepted. On failure or if slots are
 // not yet ready, requeues. If specs differ, the rejection is genuine: maintains rollback state.
 func (r *CommittedResourceController) handleRejectedGeneration(ctx context.Context, logger logr.Logger, cr *v1alpha1.CommittedResource) (ctrl.Result, error) {
+	// globalArithmetic mode: slot-based recovery and rollback are not applicable.
+	// The CR stays rejected for the current generation; a new generation triggers re-evaluation.
+	if r.ramCapacityMode(cr) == CapacityModeGlobalArithmetic {
+		logger.V(1).Info("spec already rejected for current generation (globalArithmetic)", "generation", cr.Generation)
+		return ctrl.Result{}, nil
+	}
 	// Recovery: if the current spec matches the accepted spec, the rejection was
 	// spurious (e.g. transient host failure). Check if slots have since recovered.
 	// Only safe when specs match — if they differ, the rejection was genuine (bad new spec)
@@ -314,16 +334,20 @@ func (r *CommittedResourceController) handleRejectedGeneration(ctx context.Conte
 	return ctrl.Result{}, r.rollbackToAccepted(ctx, logger, cr)
 }
 
-// reconcileCoresHeadroom handles acceptance of CPU core commitments.
-// No Reservation CRDs are created; instead it reads the flavor group's total CPU capacity
-// from the FlavorGroupCapacity CRD and sums already-accepted CPU CRs for the same
-// (flavorGroup, AZ) to check whether sufficient headroom exists.
-// TODO (#789) unify with main reservation path once resource type abstraction is in place
-func (r *CommittedResourceController) reconcileCoresHeadroom(ctx context.Context, logger logr.Logger, cr *v1alpha1.CommittedResource) (ctrl.Result, error) {
+// reconcileArithmeticHeadroom handles acceptance of commitments using arithmetic headroom checks.
+// No Reservation CRDs are created; instead it reads the flavor group's total capacity
+// for the resource type from the FlavorGroupCapacity CRD and sums already-accepted CRs
+// for the same (flavorGroup, AZ) to check whether sufficient headroom exists.
+// Used for Cores and for RAM with globalArithmetic capacity mode.
+func (r *CommittedResourceController) reconcileArithmeticHeadroom(ctx context.Context, cr *v1alpha1.CommittedResource) (ctrl.Result, error) {
+	logger := LoggerFromContext(ctx)
 	if isRejectedForGeneration(cr) {
 		logger.V(1).Info("spec already rejected for current generation", "generation", cr.Generation)
 		return ctrl.Result{}, nil
 	}
+
+	resourceType := cr.Spec.ResourceType
+	capacityKey := string(resourceType)
 
 	// Find the FlavorGroupCapacity CRD for this (flavorGroup, AZ).
 	var capacityList v1alpha1.FlavorGroupCapacityList
@@ -350,7 +374,7 @@ func (r *CommittedResourceController) reconcileCoresHeadroom(ctx context.Context
 		return ctrl.Result{RequeueAfter: delay}, r.setNotReadyRetry(ctx, cr, "waiting for capacity data")
 	}
 
-	totalCoresQty, ok := fgCap.Status.TotalCapacity[string(v1alpha1.CommittedResourceTypeCores)]
+	totalQty, ok := fgCap.Status.TotalCapacity[capacityKey]
 	if !ok {
 		// Key absent means the capacity controller hasn't successfully probed yet.
 		// Same short/long delay split as above.
@@ -358,13 +382,13 @@ func (r *CommittedResourceController) reconcileCoresHeadroom(ctx context.Context
 		if cr.Spec.AllowRejection {
 			delay = 1 * time.Second
 		}
-		logger.V(1).Info("CPU capacity not yet populated in FlavorGroupCapacity CRD, will retry", "requeueAfter", delay)
-		return ctrl.Result{RequeueAfter: delay}, r.setNotReadyRetry(ctx, cr, "waiting for CPU capacity data")
+		logger.V(1).Info("resource capacity not yet populated in FlavorGroupCapacity CRD, will retry", "resourceType", resourceType, "requeueAfter", delay)
+		return ctrl.Result{RequeueAfter: delay}, r.setNotReadyRetry(ctx, cr, fmt.Sprintf("waiting for %s capacity data", capacityKey))
 	}
 	// Key present (even if zero): the capacity controller has run and this is the actual capacity.
-	totalCores := totalCoresQty.Value()
+	total := totalQty.Value()
 
-	// Sum cores already accepted for this (flavorGroup, AZ), excluding this CR.
+	// Sum capacity already accepted for this (flavorGroup, AZ), excluding this CR.
 	var alreadyCommitted int64
 	var crList v1alpha1.CommittedResourceList
 	if err := r.List(ctx, &crList); err != nil {
@@ -374,7 +398,7 @@ func (r *CommittedResourceController) reconcileCoresHeadroom(ctx context.Context
 		if other.Spec.CommitmentUUID == cr.Spec.CommitmentUUID {
 			continue
 		}
-		if other.Spec.ResourceType != v1alpha1.CommittedResourceTypeCores {
+		if other.Spec.ResourceType != resourceType {
 			continue
 		}
 		if other.Spec.FlavorGroupName != cr.Spec.FlavorGroupName || other.Spec.AvailabilityZone != cr.Spec.AvailabilityZone {
@@ -389,27 +413,28 @@ func (r *CommittedResourceController) reconcileCoresHeadroom(ctx context.Context
 		alreadyCommitted += other.Status.AcceptedSpec.Amount.Value()
 	}
 
-	requestedCores := cr.Spec.Amount.Value()
-	headroom := totalCores - alreadyCommitted
-	logger.V(1).Info("cores headroom check",
-		"total", totalCores,
+	requested := cr.Spec.Amount.Value()
+	headroom := total - alreadyCommitted
+	logger.V(1).Info("headroom check",
+		"resourceType", resourceType,
+		"total", total,
 		"committed", alreadyCommitted,
-		"requested", requestedCores,
+		"requested", requested,
 		"headroom", headroom,
 	)
 
-	if headroom < requestedCores {
-		reason := fmt.Sprintf("insufficient CPU cores: %d available, %d requested", headroom, requestedCores)
+	if headroom < requested {
+		reason := fmt.Sprintf("insufficient %s capacity: %d available, %d requested", capacityKey, headroom, requested)
 		if cr.Spec.AllowRejection {
-			logger.Info("cores commitment rejected", "reason", reason)
+			logger.Info("commitment rejected", "reason", reason)
 			return ctrl.Result{}, r.setNotReady(ctx, cr, v1alpha1.CommittedResourceReasonRejected, reason)
 		}
 		delay := r.retryDelay(cr)
-		logger.Info("cores headroom insufficient, will retry", "reason", reason, "requeueAfter", delay)
+		logger.Info("headroom insufficient, will retry", "reason", reason, "requeueAfter", delay)
 		return ctrl.Result{RequeueAfter: delay}, r.setNotReadyRetry(ctx, cr, reason)
 	}
 
-	logger.Info("cores commitment accepted", "generation", cr.Generation, "cores", requestedCores)
+	logger.Info("commitment accepted", "generation", cr.Generation, "resourceType", resourceType, "amount", requested)
 	initialGen := cr.Generation
 	if err := r.setAccepted(ctx, cr); err != nil {
 		return ctrl.Result{}, err
@@ -427,6 +452,17 @@ func (r *CommittedResourceController) reconcileCoresHeadroom(ctx context.Context
 		return ctrl.Result{RequeueAfter: 1 * time.Second}, nil
 	}
 	return ctrl.Result{}, nil
+}
+
+// ramCapacityMode returns the capacity mode configured for the RAM resource of the given
+// CR's flavor group. Returns CapacityModeGlobalArithmetic only when explicitly configured;
+// all other values (including empty string) return CapacityModeReservationSlots.
+func (r *CommittedResourceController) ramCapacityMode(cr *v1alpha1.CommittedResource) string {
+	cfg := ResourceConfigForGroup(r.Conf.FlavorGroupResourceConfig, cr.Spec.FlavorGroupName)
+	if cfg.RAM.CapacityMode == CapacityModeGlobalArithmetic {
+		return CapacityModeGlobalArithmetic
+	}
+	return CapacityModeReservationSlots
 }
 
 func (r *CommittedResourceController) applyReservationState(ctx context.Context, logger logr.Logger, cr *v1alpha1.CommittedResource) (*ApplyResult, error) {
