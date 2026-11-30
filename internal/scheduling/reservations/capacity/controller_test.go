@@ -190,7 +190,7 @@ func captureScheduler(captured *sched.PlacementRequest, hosts []string) *sched.P
 // and the given scheduler.
 func newController(t *testing.T, c client.Client, cfg Config, scheduler *sched.Placement) *Reconciler {
 	t.Helper()
-	return NewController(c, cfg, nil, scheduler)
+	return NewController(c, cfg, nil, scheduler, nil)
 }
 
 // --- unit tests for pure helper functions ---
@@ -300,7 +300,7 @@ func TestReconcileAZ_CreatesCRD(t *testing.T) {
 
 	ctrl.reconcileAZ(context.Background(), az,
 		map[string]compute.FlavorGroupFeature{groupName: groupData},
-		hvByName, map[string]map[string]int64{}, nil, nil, map[vmUsageKey]vmUsage{})
+		hvByName, map[string]map[string]int64{}, nil, nil, map[vmUsageKey]vmUsage{}, nil)
 
 	var crd v1alpha1.FlavorGroupCapacity
 	if err := fakeClient.Get(context.Background(), types.NamespacedName{Name: crdNameFor(groupName, az)}, &crd); err != nil {
@@ -388,7 +388,7 @@ func TestReconcileAZ_RawCapacityIncludesOccupiedHosts(t *testing.T) {
 
 	ctrl.reconcileAZ(context.Background(), az,
 		map[string]compute.FlavorGroupFeature{groupName: groupData},
-		hvByName, map[string]map[string]int64{}, nil, nil, map[vmUsageKey]vmUsage{})
+		hvByName, map[string]map[string]int64{}, nil, nil, map[vmUsageKey]vmUsage{}, nil)
 
 	var crd v1alpha1.FlavorGroupCapacity
 	if err := fakeClient.Get(context.Background(), types.NamespacedName{Name: crdNameFor(groupName, az)}, &crd); err != nil {
@@ -446,7 +446,7 @@ func TestReconcileAZ_WritesReservedCapacity(t *testing.T) {
 	ctrl.reconcileAZ(context.Background(), az,
 		map[string]compute.FlavorGroupFeature{groupName: groupData},
 		hvByName, map[string]map[string]int64{}, committedByGroupAZ,
-		map[vmUsageKey]map[string]int64{}, map[vmUsageKey]vmUsage{})
+		map[vmUsageKey]map[string]int64{}, map[vmUsageKey]vmUsage{}, nil)
 
 	var crd v1alpha1.FlavorGroupCapacity
 	if err := fakeClient.Get(context.Background(), types.NamespacedName{Name: crdNameFor(groupName, az)}, &crd); err != nil {
@@ -614,7 +614,7 @@ func TestReconcileAZ_SkipsCRDWriteOnSchedulerError(t *testing.T) {
 
 	ctrl.reconcileAZ(context.Background(), az,
 		map[string]compute.FlavorGroupFeature{groupName: groupData},
-		map[string]hv1.Hypervisor{}, map[string]map[string]int64{}, nil, nil, map[vmUsageKey]vmUsage{})
+		map[string]hv1.Hypervisor{}, map[string]map[string]int64{}, nil, nil, map[vmUsageKey]vmUsage{}, nil)
 
 	// Stale probes → CRD must NOT be written; last good state is preserved.
 	var list v1alpha1.FlavorGroupCapacityList
@@ -680,7 +680,7 @@ func TestReconcileAZ_MarksExistingCRDNotReadyOnSchedulerError(t *testing.T) {
 
 	ctrl.reconcileAZ(context.Background(), az,
 		map[string]compute.FlavorGroupFeature{groupName: groupData},
-		hvByName, map[string]map[string]int64{}, nil, nil, map[vmUsageKey]vmUsage{})
+		hvByName, map[string]map[string]int64{}, nil, nil, map[vmUsageKey]vmUsage{}, nil)
 
 	var crd v1alpha1.FlavorGroupCapacity
 	if err := fakeClient.Get(context.Background(), types.NamespacedName{Name: crdName}, &crd); err != nil {
@@ -743,9 +743,9 @@ func TestReconcileAZ_IdempotentUpdate(t *testing.T) {
 	groups := map[string]compute.FlavorGroupFeature{groupName: groupData}
 
 	// First call
-	ctrl.reconcileAZ(context.Background(), az, groups, hvByName, map[string]map[string]int64{}, nil, nil, map[vmUsageKey]vmUsage{})
+	ctrl.reconcileAZ(context.Background(), az, groups, hvByName, map[string]map[string]int64{}, nil, nil, map[vmUsageKey]vmUsage{}, nil)
 	// Second call — should not error on the already-existing CRD.
-	ctrl.reconcileAZ(context.Background(), az, groups, hvByName, map[string]map[string]int64{}, nil, nil, map[vmUsageKey]vmUsage{})
+	ctrl.reconcileAZ(context.Background(), az, groups, hvByName, map[string]map[string]int64{}, nil, nil, map[vmUsageKey]vmUsage{}, nil)
 
 	var crd v1alpha1.FlavorGroupCapacity
 	if err := fakeClient.Get(context.Background(), types.NamespacedName{Name: crdName}, &crd); err != nil {
@@ -967,7 +967,7 @@ func TestReconcileAZ_ZeroMemoryFlavorSkipped(t *testing.T) {
 	// reconcileAZ logs and skips groups with zero memory; it does not return an error.
 	c.reconcileAZ(context.Background(), "az-a",
 		map[string]compute.FlavorGroupFeature{"hana-v2": groupData},
-		nil, nil, nil, nil, nil)
+		nil, nil, nil, nil, nil, nil)
 
 	// No CRD should have been created.
 	var list v1alpha1.FlavorGroupCapacityList
@@ -1253,7 +1253,7 @@ func TestComputeVMUsage_ZerosOutWhenAllVMsRemoved(t *testing.T) {
 	ctrl := NewController(fakeClient, Config{
 		TotalPipeline:     "kvm-general-purpose-load-balancing",
 		PlaceablePipeline: "kvm-general-purpose",
-	}, vmSource, scheduler)
+	}, vmSource, scheduler, nil)
 
 	smallFlavor := compute.FlavorInGroup{Name: groupName + "-small", MemoryMB: memMB, VCPUs: 2}
 	groupData := compute.FlavorGroupFeature{
@@ -1279,7 +1279,7 @@ func TestComputeVMUsage_ZerosOutWhenAllVMsRemoved(t *testing.T) {
 	}
 
 	// Now run reconcileAZ to verify the CRD gets zeroed out.
-	ctrl.reconcileAZ(context.Background(), az, groups, hvByName, map[string]map[string]int64{}, nil, nil, usageByKey)
+	ctrl.reconcileAZ(context.Background(), az, groups, hvByName, map[string]map[string]int64{}, nil, nil, usageByKey, nil)
 
 	var crd v1alpha1.FlavorGroupCapacity
 	if err := fakeClient.Get(context.Background(), types.NamespacedName{Name: crdName}, &crd); err != nil {
@@ -1347,7 +1347,7 @@ func TestProbeScheduler_SetsCapacityProbeIntent(t *testing.T) {
 	var capturedReq sched.PlacementRequest
 	captured := captureScheduler(&capturedReq, []string{"host-1"})
 
-	c := NewController(fake.NewClientBuilder().WithScheme(scheme).Build(), Config{}, nil, captured)
+	c := NewController(fake.NewClientBuilder().WithScheme(scheme).Build(), Config{}, nil, captured, nil)
 	hvByName := map[string]hv1.Hypervisor{"host-1": *hv}
 	flavor := compute.FlavorInGroup{Name: "test-flavor", MemoryMB: 4096}
 
@@ -1390,7 +1390,7 @@ func TestReconcile_ReactsToKnowledgeChange(t *testing.T) {
 		PlaceablePipeline:    "kvm-general-purpose",
 		ReconcileInterval:    metav1.Duration{Duration: 5 * time.Minute},
 		MinReconcileInterval: metav1.Duration{Duration: 30 * time.Second},
-	}, nil, scheduler)
+	}, nil, scheduler, nil)
 
 	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: coalescedKey}}
 	result, err := r.Reconcile(context.Background(), req)
@@ -1440,7 +1440,7 @@ func TestReconcile_MinIntervalEarlyReturn(t *testing.T) {
 		PlaceablePipeline:    "kvm-general-purpose",
 		ReconcileInterval:    metav1.Duration{Duration: 5 * time.Minute},
 		MinReconcileInterval: metav1.Duration{Duration: minInterval},
-	}, nil, scheduler)
+	}, nil, scheduler, nil)
 
 	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: coalescedKey}}
 
@@ -1468,5 +1468,225 @@ func TestReconcile_MinIntervalEarlyReturn(t *testing.T) {
 	}
 	if len(list.Items) != 1 {
 		t.Errorf("expected 1 CRD (only first reconcile ran), got %d", len(list.Items))
+	}
+}
+
+// newCRReservation is a test helper that builds a committed-resource Reservation with Status.Host set.
+func newCRReservation(name, flavorGroup, host string) *v1alpha1.Reservation {
+	return &v1alpha1.Reservation{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: name,
+			Labels: map[string]string{
+				v1alpha1.LabelReservationType: v1alpha1.ReservationTypeLabelCommittedResource,
+			},
+		},
+		Spec: v1alpha1.ReservationSpec{
+			Type: v1alpha1.ReservationTypeCommittedResource,
+			CommittedResourceReservation: &v1alpha1.CommittedResourceReservationSpec{
+				ResourceGroup: flavorGroup,
+			},
+		},
+		Status: v1alpha1.ReservationStatus{Host: host},
+	}
+}
+
+func TestGcDriftedCRSlots(t *testing.T) {
+	const az = "qa-de-1a"
+	const otherAZ = "qa-de-1b"
+
+	tests := []struct {
+		name         string
+		results      []probeGroupResult
+		hvByName     map[string]hv1.Hypervisor
+		reservations []*v1alpha1.Reservation
+		wantDeleted  int
+		wantKept     []string // reservation names expected to survive
+	}{
+		{
+			name: "deletes slot on host that left the flavor group",
+			results: []probeGroupResult{{
+				groupName:               "hana-v2",
+				allFresh:                true,
+				smallestTotalCandidates: []string{"host-1", "host-2"},
+			}},
+			hvByName: map[string]hv1.Hypervisor{
+				"host-1": *newHypervisor("host-1", az, 0),
+				"host-2": *newHypervisor("host-2", az, 0),
+				"host-3": *newHypervisor("host-3", az, 0),
+			},
+			reservations: []*v1alpha1.Reservation{
+				newCRReservation("slot-valid", "hana-v2", "host-1"),
+				newCRReservation("slot-drifted", "hana-v2", "host-3"),
+			},
+			wantDeleted: 1,
+			wantKept:    []string{"slot-valid"},
+		},
+		{
+			name: "skips unplaced slot (Status.Host empty)",
+			results: []probeGroupResult{{
+				groupName:               "hana-v2",
+				allFresh:                true,
+				smallestTotalCandidates: []string{"host-1"},
+			}},
+			hvByName: map[string]hv1.Hypervisor{
+				"host-1": *newHypervisor("host-1", az, 0),
+			},
+			reservations: []*v1alpha1.Reservation{
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:   "unplaced",
+						Labels: map[string]string{v1alpha1.LabelReservationType: v1alpha1.ReservationTypeLabelCommittedResource},
+					},
+					Spec: v1alpha1.ReservationSpec{
+						Type: v1alpha1.ReservationTypeCommittedResource,
+						CommittedResourceReservation: &v1alpha1.CommittedResourceReservationSpec{
+							ResourceGroup: "hana-v2",
+						},
+					},
+					// Status.Host intentionally empty
+				},
+			},
+			wantDeleted: 0,
+			wantKept:    []string{"unplaced"},
+		},
+		{
+			name: "fails open when probe data is not fresh",
+			results: []probeGroupResult{{
+				groupName:               "hana-v2",
+				allFresh:                false, // probe failed
+				smallestTotalCandidates: nil,
+			}},
+			hvByName: map[string]hv1.Hypervisor{
+				"host-bad": *newHypervisor("host-bad", az, 0),
+			},
+			reservations: []*v1alpha1.Reservation{
+				newCRReservation("slot-on-bad-host", "hana-v2", "host-bad"),
+			},
+			wantDeleted: 0,
+			wantKept:    []string{"slot-on-bad-host"},
+		},
+		{
+			name: "skips slots in a different AZ",
+			results: []probeGroupResult{{
+				groupName:               "hana-v2",
+				allFresh:                true,
+				smallestTotalCandidates: []string{"host-1"},
+			}},
+			hvByName: map[string]hv1.Hypervisor{
+				"host-1":        *newHypervisor("host-1", az, 0),
+				"host-other-az": *newHypervisor("host-other-az", otherAZ, 0),
+			},
+			reservations: []*v1alpha1.Reservation{
+				// This slot is on host-other-az which is not in the allowed set for this AZ.
+				// But it belongs to a different AZ, so this reconcile pass must not delete it.
+				newCRReservation("slot-other-az", "hana-v2", "host-other-az"),
+			},
+			wantDeleted: 0,
+			wantKept:    []string{"slot-other-az"},
+		},
+		{
+			name: "skips slots for unknown flavor group (not in results)",
+			results: []probeGroupResult{{
+				groupName:               "hana-v2",
+				allFresh:                true,
+				smallestTotalCandidates: []string{"host-1"},
+			}},
+			hvByName: map[string]hv1.Hypervisor{
+				"host-1": *newHypervisor("host-1", az, 0),
+				"host-2": *newHypervisor("host-2", az, 0),
+			},
+			reservations: []*v1alpha1.Reservation{
+				// This slot is for group "other-group" which is not in results → fail open.
+				newCRReservation("slot-unknown-group", "other-group", "host-2"),
+			},
+			wantDeleted: 0,
+			wantKept:    []string{"slot-unknown-group"},
+		},
+		{
+			name: "shared host: slot for group A on host also in group B is kept",
+			results: []probeGroupResult{
+				{
+					groupName:               "group-a",
+					allFresh:                true,
+					smallestTotalCandidates: []string{"host-1", "host-shared"},
+				},
+				{
+					groupName:               "group-b",
+					allFresh:                true,
+					smallestTotalCandidates: []string{"host-shared", "host-3"},
+				},
+			},
+			hvByName: map[string]hv1.Hypervisor{
+				"host-1":       *newHypervisor("host-1", az, 0),
+				"host-shared":  *newHypervisor("host-shared", az, 0),
+				"host-3":       *newHypervisor("host-3", az, 0),
+				"host-drifted": *newHypervisor("host-drifted", az, 0),
+			},
+			reservations: []*v1alpha1.Reservation{
+				newCRReservation("slot-a-on-shared", "group-a", "host-shared"),  // allowed: host-shared is in group-a's set
+				newCRReservation("slot-a-drifted", "group-a", "host-drifted"),   // not allowed: host-drifted not in group-a's set
+				newCRReservation("slot-b-on-shared", "group-b", "host-shared"),  // allowed: host-shared is in group-b's set
+			},
+			wantDeleted: 1,
+			wantKept:    []string{"slot-a-on-shared", "slot-b-on-shared"},
+		},
+		{
+			name:    "no results — returns zero without listing",
+			results: []probeGroupResult{},
+			hvByName: map[string]hv1.Hypervisor{
+				"host-1": *newHypervisor("host-1", az, 0),
+			},
+			reservations: []*v1alpha1.Reservation{
+				newCRReservation("slot-1", "hana-v2", "host-1"),
+			},
+			wantDeleted: 0,
+			wantKept:    []string{"slot-1"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			scheme := newTestScheme(t)
+			objs := make([]client.Object, 0, len(tc.reservations))
+			for _, r := range tc.reservations {
+				objs = append(objs, r)
+			}
+			fakeClient := fake.NewClientBuilder().
+				WithScheme(scheme).
+				WithObjects(objs...).
+				WithStatusSubresource(&v1alpha1.Reservation{}).
+				Build()
+
+			ctrl := newController(t, fakeClient, Config{}, newMockSchedulerHosts(nil))
+			items := make([]v1alpha1.Reservation, 0, len(tc.reservations))
+			for _, r := range tc.reservations {
+				items = append(items, *r)
+			}
+			deleted := ctrl.gcDriftedCRSlots(context.Background(), tc.results, az, tc.hvByName, items, log.WithValues())
+
+			if deleted != tc.wantDeleted {
+				t.Errorf("gcDriftedCRSlots() deleted %d, want %d", deleted, tc.wantDeleted)
+			}
+
+			var remaining v1alpha1.ReservationList
+			if err := fakeClient.List(context.Background(), &remaining); err != nil {
+				t.Fatalf("failed to list reservations: %v", err)
+			}
+			survivorNames := make([]string, 0, len(remaining.Items))
+			for _, r := range remaining.Items {
+				survivorNames = append(survivorNames, r.Name)
+			}
+			sort.Strings(survivorNames)
+			sort.Strings(tc.wantKept)
+			if len(survivorNames) != len(tc.wantKept) {
+				t.Errorf("remaining reservations = %v, want %v", survivorNames, tc.wantKept)
+				return
+			}
+			for i := range tc.wantKept {
+				if survivorNames[i] != tc.wantKept[i] {
+					t.Errorf("remaining[%d] = %q, want %q", i, survivorNames[i], tc.wantKept[i])
+				}
+			}
+		})
 	}
 }
