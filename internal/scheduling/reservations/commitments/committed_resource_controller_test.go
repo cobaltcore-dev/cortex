@@ -830,7 +830,7 @@ func TestCommittedResourceController_RetryBackoff(t *testing.T) {
 }
 
 // ============================================================================
-// Tests: reconcileCoresHeadroom
+// Tests: reconcileArithmeticHeadroom (cores path)
 // ============================================================================
 
 // newTestCoresCR creates a CommittedResource with ResourceType=cores.
@@ -1370,5 +1370,178 @@ func TestCommittedResourceController_SetAcceptedIdempotent(t *testing.T) {
 	}
 	if after2.ResourceVersion != rv1 {
 		t.Errorf("ResourceVersion changed on second reconcile (%s → %s): status was patched unnecessarily", rv1, after2.ResourceVersion)
+	}
+}
+
+// ============================================================================
+// Tests: globalArithmetic capacityMode dispatch and RAM headroom
+// ============================================================================
+
+// newTestFlavorGroupCapacityWithMemory creates a FlavorGroupCapacity CRD for "test-group"/"test-az"
+// with the given total memory (in bytes) in TotalCapacity["memory"]. Used by globalArithmetic mode tests.
+func newTestFlavorGroupCapacityWithMemory(totalBytes int64) *v1alpha1.FlavorGroupCapacity {
+	return &v1alpha1.FlavorGroupCapacity{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-group-test-az-mem"},
+		Spec: v1alpha1.FlavorGroupCapacitySpec{
+			FlavorGroup:      "test-group",
+			AvailabilityZone: "test-az",
+		},
+		Status: v1alpha1.FlavorGroupCapacityStatus{
+			TotalCapacity: map[string]resource.Quantity{
+				string(v1alpha1.CommittedResourceTypeMemory): *resource.NewQuantity(totalBytes, resource.BinarySI),
+			},
+		},
+	}
+}
+
+// globalArithmeticConf returns a CommittedResourceControllerConfig with globalArithmetic mode
+// configured for "test-group".
+func globalArithmeticConf() CommittedResourceControllerConfig {
+	return CommittedResourceControllerConfig{
+		RequeueIntervalRetry: metav1.Duration{Duration: 1 * time.Minute},
+		FlavorGroupResourceConfig: map[string]FlavorGroupResourcesConfig{
+			"test-group": {
+				RAM: RAMResourceTypeConfig{CapacityMode: CapacityModeGlobalArithmetic},
+			},
+		},
+	}
+}
+
+// TestCommittedResourceController_CapacityMode verifies that the capacityMode config field routes
+// reconciliation correctly and that the arithmetic headroom check accepts/rejects as expected.
+func TestCommittedResourceController_CapacityMode(t *testing.T) {
+	gib := func(n int64) int64 { return n * 1024 * 1024 * 1024 }
+
+	tests := []struct {
+		name           string
+		capacityMode   string // CapacityModeGlobalArithmetic or "" (reservationSlots default)
+		requested      int64
+		total          int64 // capacity in FlavorGroupCapacity CRD (only for globalArithmetic)
+		existing       int64 // bytes already committed by another CR
+		existingSlots  int   // pre-existing Reservation CRDs to create before reconcile
+		allowRejection bool
+		expectedStatus metav1.ConditionStatus
+		expectedReason string
+		expectRequeue  bool
+	}{
+		{
+			// No capacity CRD, no Knowledge. Slot path fails without Knowledge → Rejected.
+			// Arithmetic path without a capacity CRD would requeue (not reject), which proves
+			// the slot path was taken when we see "Rejected".
+			name:           "reservationSlots (default): slot path taken, rejects without Knowledge",
+			capacityMode:   "",
+			requested:      gib(4),
+			allowRejection: true,
+			expectedStatus: metav1.ConditionFalse,
+			expectedReason: v1alpha1.CommittedResourceReasonRejected,
+		},
+		{
+			// Pre-existing Reservation CRDs must be cleaned up when switching to globalArithmetic.
+			name:           "globalArithmetic: pre-existing Reservation CRDs are deleted",
+			capacityMode:   CapacityModeGlobalArithmetic,
+			requested:      gib(4),
+			total:          gib(16),
+			existingSlots:  1,
+			allowRejection: true,
+			expectedStatus: metav1.ConditionTrue,
+			expectedReason: v1alpha1.CommittedResourceReasonAccepted,
+		},
+		{
+			name:           "globalArithmetic: accepted — headroom available",
+			capacityMode:   CapacityModeGlobalArithmetic,
+			requested:      gib(4),
+			total:          gib(16),
+			allowRejection: true,
+			expectedStatus: metav1.ConditionTrue,
+			expectedReason: v1alpha1.CommittedResourceReasonAccepted,
+		},
+		{
+			name:           "globalArithmetic: rejected — insufficient headroom",
+			capacityMode:   CapacityModeGlobalArithmetic,
+			requested:      gib(10),
+			total:          gib(16),
+			existing:       gib(8),
+			allowRejection: true,
+			expectedStatus: metav1.ConditionFalse,
+			expectedReason: v1alpha1.CommittedResourceReasonRejected,
+		},
+		{
+			name:           "globalArithmetic: retried — insufficient headroom, AllowRejection=false",
+			capacityMode:   CapacityModeGlobalArithmetic,
+			requested:      gib(10),
+			total:          gib(16),
+			existing:       gib(8),
+			expectedStatus: metav1.ConditionFalse,
+			expectedReason: v1alpha1.CommittedResourceReasonReserving,
+			expectRequeue:  true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			scheme := newCRTestScheme(t)
+			cr := newTestCommittedResource("test-cr", v1alpha1.CommitmentStatusConfirmed)
+			cr.Spec.Amount = *resource.NewQuantity(tt.requested, resource.BinarySI)
+			cr.Spec.AllowRejection = tt.allowRejection
+
+			objects := []client.Object{cr}
+
+			var conf CommittedResourceControllerConfig
+			if tt.capacityMode == CapacityModeGlobalArithmetic {
+				conf = globalArithmeticConf()
+				objects = append(objects, newTestFlavorGroupCapacityWithMemory(tt.total))
+			}
+
+			if tt.existingSlots > 0 {
+				objects = append(objects, &v1alpha1.Reservation{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: "test-cr-slot-0",
+						Labels: map[string]string{
+							v1alpha1.LabelReservationType: v1alpha1.ReservationTypeLabelCommittedResource,
+						},
+					},
+					Spec: v1alpha1.ReservationSpec{
+						Type: v1alpha1.ReservationTypeCommittedResource,
+						CommittedResourceReservation: &v1alpha1.CommittedResourceReservationSpec{
+							CommitmentUUID: cr.Spec.CommitmentUUID,
+						},
+					},
+				})
+			}
+
+			if tt.existing > 0 {
+				otherCR := newTestCommittedResource("other-cr", v1alpha1.CommitmentStatusConfirmed)
+				otherCR.Spec.CommitmentUUID = "other-uuid-5678"
+				otherCR.Spec.Amount = *resource.NewQuantity(tt.existing, resource.BinarySI)
+				otherSpec := otherCR.Spec
+				otherCR.Status.AcceptedSpec = &otherSpec
+				objects = append(objects, otherCR)
+			}
+
+			k8sClient := newCRTestClient(scheme, objects...)
+			controller := &CommittedResourceController{
+				Client: k8sClient,
+				Scheme: scheme,
+				Conf:   conf,
+			}
+
+			result, err := controller.Reconcile(context.Background(), reconcileReq(cr.Name))
+			if err != nil {
+				t.Fatalf("reconcile: %v", err)
+			}
+
+			assertCondition(t, k8sClient, cr.Name, tt.expectedStatus, tt.expectedReason)
+			if tt.expectRequeue && result.RequeueAfter == 0 {
+				t.Errorf("expected requeue, got none")
+			}
+			if !tt.expectRequeue && result.RequeueAfter != 0 {
+				t.Errorf("expected no requeue, got RequeueAfter=%v", result.RequeueAfter)
+			}
+			// Both paths leave zero child Reservations: arithmetic never creates them,
+			// slot path deletes them on rejection.
+			if got := countChildReservations(t, k8sClient, cr.Spec.CommitmentUUID); got != 0 {
+				t.Errorf("expected 0 child Reservations, got %d", got)
+			}
+		})
 	}
 }
