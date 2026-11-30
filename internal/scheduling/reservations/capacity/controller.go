@@ -632,7 +632,9 @@ func (c *Reconciler) reconcileAZ(
 		}
 	}
 
-	c.gcDriftedCRSlots(ctx, results, az, hvByName, reservations, logger)
+	if c.config.EnableGCOutdatedCRSlots {
+		c.gcDriftedCRSlots(ctx, results, az, hvByName, reservations, logger)
+	}
 }
 
 // sumEffectiveCapacity sums the effective memory and CPU of the named hosts, keyed by

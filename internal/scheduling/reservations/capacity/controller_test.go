@@ -1623,9 +1623,9 @@ func TestGcDriftedCRSlots(t *testing.T) {
 				"host-drifted": *newHypervisor("host-drifted", az, 0),
 			},
 			reservations: []*v1alpha1.Reservation{
-				newCRReservation("slot-a-on-shared", "group-a", "host-shared"),  // allowed: host-shared is in group-a's set
-				newCRReservation("slot-a-drifted", "group-a", "host-drifted"),   // not allowed: host-drifted not in group-a's set
-				newCRReservation("slot-b-on-shared", "group-b", "host-shared"),  // allowed: host-shared is in group-b's set
+				newCRReservation("slot-a-on-shared", "group-a", "host-shared"), // allowed: host-shared is in group-a's set
+				newCRReservation("slot-a-drifted", "group-a", "host-drifted"),  // not allowed: host-drifted not in group-a's set
+				newCRReservation("slot-b-on-shared", "group-b", "host-shared"), // allowed: host-shared is in group-b's set
 			},
 			wantDeleted: 1,
 			wantKept:    []string{"slot-a-on-shared", "slot-b-on-shared"},
