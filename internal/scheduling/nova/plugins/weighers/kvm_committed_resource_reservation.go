@@ -18,10 +18,14 @@ import (
 // Options for the KVM committed resource reservation weigher.
 type KVMCommittedResourceReservationOpts struct {
 	// Weight assigned to hosts that have a matching Reservation with free capacity.
-	// Default: 1.0
+	// Activations are tanh-squashed before being summed into the pipeline, so values
+	// beyond ~3.0 saturate (tanh(3)≈0.995) and have no additional effect on their own;
+	// the pipeline-level multiplier is the lever for making this weigher dominate.
+	// Default: 3.0
 	ReservationHostWeight *float64 `json:"reservationHostWeight,omitempty"`
-	// Weight assigned to hosts without a matching Reservation.
-	// Default: 0.1
+	// Weight assigned to hosts without a matching Reservation. Default 0.0 means such
+	// hosts receive no boost from this weigher, maximising the gap to reservation hosts.
+	// Default: 0.0
 	DefaultHostWeight *float64 `json:"defaultHostWeight,omitempty"`
 }
 
@@ -31,14 +35,14 @@ func (o KVMCommittedResourceReservationOpts) Validate() error {
 
 func (o KVMCommittedResourceReservationOpts) GetReservationHostWeight() float64 {
 	if o.ReservationHostWeight == nil {
-		return 1.0
+		return 3.0
 	}
 	return *o.ReservationHostWeight
 }
 
 func (o KVMCommittedResourceReservationOpts) GetDefaultHostWeight() float64 {
 	if o.DefaultHostWeight == nil {
-		return 0.1
+		return 0.0
 	}
 	return *o.DefaultHostWeight
 }
