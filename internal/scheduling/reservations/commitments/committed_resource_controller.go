@@ -147,12 +147,10 @@ func (r *CommittedResourceController) reconcilePending(ctx context.Context, logg
 		}
 		cr.Status.Scheduling.ReadySlots = int32(readySlots)        //nolint:gosec
 		cr.Status.Scheduling.TotalSlots = int32(result.TotalSlots) //nolint:gosec
-		if allocatedMB > 0 {
-			if cr.Status.Scheduling.UsedResources == nil {
-				cr.Status.Scheduling.UsedResources = make(map[string]resource.Quantity)
-			}
-			cr.Status.Scheduling.UsedResources["memory"] = mbToQuantity(allocatedMB)
+		if cr.Status.Scheduling.UsedResources == nil {
+			cr.Status.Scheduling.UsedResources = make(map[string]resource.Quantity)
 		}
+		cr.Status.Scheduling.UsedResources["memory"] = mbToQuantity(allocatedMB)
 		prev := schedOld.Status.Scheduling
 		if prev == nil ||
 			prev.ReadySlots != cr.Status.Scheduling.ReadySlots ||
@@ -275,12 +273,10 @@ func (r *CommittedResourceController) reconcileCommitted(ctx context.Context, lo
 		}
 		cr.Status.Scheduling.ReadySlots = int32(readySlots)        //nolint:gosec
 		cr.Status.Scheduling.TotalSlots = int32(result.TotalSlots) //nolint:gosec
-		if allocatedMB > 0 {
-			if cr.Status.Scheduling.UsedResources == nil {
-				cr.Status.Scheduling.UsedResources = make(map[string]resource.Quantity)
-			}
-			cr.Status.Scheduling.UsedResources["memory"] = mbToQuantity(allocatedMB)
+		if cr.Status.Scheduling.UsedResources == nil {
+			cr.Status.Scheduling.UsedResources = make(map[string]resource.Quantity)
 		}
+		cr.Status.Scheduling.UsedResources["memory"] = mbToQuantity(allocatedMB)
 		prev := schedOld.Status.Scheduling
 		if prev == nil ||
 			prev.ReadySlots != cr.Status.Scheduling.ReadySlots ||
@@ -358,21 +354,23 @@ func (r *CommittedResourceController) reconcileCommitted(ctx context.Context, lo
 			logger.Error(improveErr, "allocation improvement pass failed")
 		}
 		// Update UsedResources with total allocated memory from the improvement pass.
-		{
-			schedOld := latest.DeepCopy()
-			if latest.Status.Scheduling == nil {
-				latest.Status.Scheduling = &v1alpha1.SchedulingStatus{}
-			}
-			if latest.Status.Scheduling.UsedResources == nil {
-				latest.Status.Scheduling.UsedResources = make(map[string]resource.Quantity)
-			}
-			newQ := mbToQuantity(totalAllocMB)
-			if prev, ok := latest.Status.Scheduling.UsedResources["memory"]; !ok || !prev.Equal(newQ) {
-				latest.Status.Scheduling.UsedResources["memory"] = newQ
-				latest.Status.StatusSummary = computeStatusSummary(latest.Spec, latest.Status, time.Now())
-				logger.V(1).Info("scheduling usedResources changed after improvement pass, patching", "allocatedMB", totalAllocMB)
-				if patchErr := r.Status().Patch(ctx, &latest, client.MergeFrom(schedOld)); patchErr != nil {
-					logger.Error(patchErr, "failed to patch UsedResources in scheduling status")
+		if improveErr == nil {
+			{
+				schedOld := latest.DeepCopy()
+				if latest.Status.Scheduling == nil {
+					latest.Status.Scheduling = &v1alpha1.SchedulingStatus{}
+				}
+				if latest.Status.Scheduling.UsedResources == nil {
+					latest.Status.Scheduling.UsedResources = make(map[string]resource.Quantity)
+				}
+				newQ := mbToQuantity(totalAllocMB)
+				if prev, ok := latest.Status.Scheduling.UsedResources["memory"]; !ok || !prev.Equal(newQ) {
+					latest.Status.Scheduling.UsedResources["memory"] = newQ
+					latest.Status.StatusSummary = computeStatusSummary(latest.Spec, latest.Status, time.Now())
+					logger.V(1).Info("scheduling usedResources changed after improvement pass, patching", "allocatedMB", totalAllocMB)
+					if patchErr := r.Status().Patch(ctx, &latest, client.MergeFrom(schedOld)); patchErr != nil {
+						logger.Error(patchErr, "failed to patch UsedResources in scheduling status")
+					}
 				}
 			}
 		}
