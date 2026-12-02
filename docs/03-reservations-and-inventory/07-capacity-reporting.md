@@ -8,8 +8,8 @@
 
 Cortex tells Limes how much capacity each flavor group has, per availability zone, through the LIQUID
 `report-capacity` endpoint. The number is not computed on demand — it is served from `FlavorGroupCapacity`
-CRDs that the capacity controller pre-computes on an interval, and read back by `CalculateCapacity`. For every
-flavor group Cortex reports three resources: `_instances`, `_ram`, and `_cores`.
+CRDs that the capacity controller pre-computes on an interval. For every flavor group Cortex reports three
+resources: `_instances`, `_ram`, and `_cores`.
 
 This page describes what that value really is today, why it breaks once flavor groups start **sharing hosts**,
 and the model we are moving to: a single disjoint split of *installed capacity minus failover*.
@@ -26,11 +26,6 @@ Although the code has two visibly different paths, both collapse to the same thi
 Strip the bookkeeping and every reported number is **installed capacity minus failover**. It is correct today
 only because flavor groups have had **disjoint host sets** — each group is computed as if it owned its whole
 eligible pool, which is fine as long as no two groups draw on the same host.
-
-A lot of the surrounding computation never reaches the report. The round-robin split that used to exist is, in
-practice, unconsumed by the reported numbers; `FreeCapacity`, running counts, committed sums, and the
-per-flavor placeability probes feed Prometheus and `kubectl` columns only. They are observability, not report
-inputs.
 
 ## Why it breaks: overlapping flavor groups
 
@@ -61,6 +56,13 @@ Two edge cases anchor the model:
   *empty-datacenter − failover* — the behaviour that is already correct today for non-shared groups.
 - A **shared** host has its `available(h)` divided into whole slots across the competing groups, with any
   sub-slot remainder left stranded (a safe, conservative under-count).
+
+The whole-slot division only matters where groups contend for the same host — in today's topology, the
+fixed-ratio groups (e.g. the HANA sizes). A group that shares no hosts — the single-owner case above, which
+includes every variable-ratio group today — simply takes its hosts' full `available(h)` per dimension; how that
+full amount becomes `_instances`, `_ram`, and `_cores` is the subject of
+[Rendering](#rendering-slots-versus-raw) below. So the slot split is applied to the sharing (fixed-ratio)
+groups; the rest is a direct per-dimension sum.
 
 ### The round-robin split
 
@@ -130,23 +132,15 @@ slice of reserved capacity, and those are what `available(h)` subtracts. The new
 reservations — which hold whole hosts empty — are **ignored** by capacity reporting for now, during the
 transition from the slot model to the host model.
 
-> Note: failover-host reservations must be *actively* excluded. The shared
-> `ReservationEffectivelyBlockedCapacity` helper reports the full host capacity for a failover-host reservation,
-> and the reporting path would otherwise subtract it. The exclusion belongs only to the reporting path; the
-> scheduler's own capacity accounting and the oversubscription controller rely on the shared helper's
-> behaviour and must not be changed.
+Failover-host reservations must be *actively* excluded from the reported number — a reserved host otherwise
+registers as blocked capacity and would be subtracted. This exclusion is specific to capacity reporting; the
+scheduler keeping workload off those hosts is a separate concern and is unaffected.
 
-To make the eventual switch cheap, the carve-out is written as a single, swappable function driven by the set
-of reservation types that count as failover for reporting:
-
-```
-failoverBlockedCapacity(h) = Σ over reservations on h whose type ∈ FailoverCountedTypes
-                               of ReservationEffectivelyBlockedCapacity(res)
-```
-
-Today `FailoverCountedTypes = {Failover}`. When the failover model finishes moving to whole hosts, the set flips
-to `{FailoverHost}` (or carries both during migration) and a failover-host host makes `available(h) = 0` — with
-no other structural change to capacity reporting.
+The carve-out is defined by **which reservation types count as failover for reporting**, so that moving from the
+slot model to the host model is a single, localized change. Today that is the failover slots; once failover is
+fully host-based, a reserved failover host contributes its whole capacity to the carve-out, making
+`available(h) = 0` for that host. The target already assumes this switch will happen — the only thing that
+changes is the set of counted types.
 
 ## Stability: don't churn the report
 
@@ -160,13 +154,12 @@ Limes *pulls* the capacity report, so Cortex never pushes to it; the cost to wat
   capacity-relevant field actually changed, comparing on a semantic diff and keeping a bare "last reconciled"
   timestamp out of that comparison, so an unchanged AZ does not rewrite its CRD every interval.
 
-## What this removes
+## Consequences
 
-Adopting the single split lets the two legacy report paths and their scaffolding go: the fixed-ratio
-installed-totals path, the variable-ratio `running + free + committed` path, the raw-capacity host-sum that
-double-counted shared hosts, the separate committed-reserved addition (now inherent in `total − failover`), and
-the per-flavor placeability probing on the report path (kept only where it still feeds metrics). Fields that
-exist purely for Prometheus or `kubectl` columns stay until confirmed unused.
+A single disjoint split is the whole model: it replaces the two divergent per-ratio computations and removes
+the need for a separate committed-reserved term, since committed capacity is now inherent in `total − failover`.
+Breakdowns that do not feed the report — per-flavor placeability, running-versus-free splits — are orthogonal
+observability and can remain as metrics.
 
 ## Next
 
