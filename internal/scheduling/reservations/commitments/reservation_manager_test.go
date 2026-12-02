@@ -674,7 +674,12 @@ func TestApplyCommitmentState_PAYG(t *testing.T) {
 				// Different commitment UUID so Phase 1 doesn't count it against our delta.
 				func() v1alpha1.Reservation {
 					s := withAZ(newTestCRSlot("other-cr-0", 8, hvName, "test-group",
-						map[string]v1alpha1.CommittedResourceAllocation{vmUUID: {ObjectRef: corev1.ObjectReference{Name: vmUUID}}}), az)
+						map[string]v1alpha1.CommittedResourceAllocation{vmUUID: {
+							ObjectRef: corev1.ObjectReference{Name: vmUUID},
+							Resources: map[hv1.ResourceName]resource.Quantity{
+								hv1.ResourceMemory: *resource.NewQuantity(8*1024*1024*1024, resource.BinarySI),
+							},
+						}}), az)
 					s.Spec.CommittedResourceReservation.CommitmentUUID = "other-uuid"
 					return s
 				}(),

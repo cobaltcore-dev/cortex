@@ -17,6 +17,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 )
@@ -257,11 +258,11 @@ func (m *ReservationManager) ApplyCommitmentState(
 			sortCandidatesDesc(allCandidates)
 
 			for deltaMemoryBytes > 0 && len(allCandidates) > 0 {
-				// Largest candidate that fits the delta (candidates sorted descending).
+				// Largest remaining candidate that fits the delta (candidates sorted descending by RemainingMemoryMB).
 				// If none fit, pick the smallest to minimize waste on the undersized slot.
 				idx := len(allCandidates) - 1
 				for i, c := range allCandidates {
-					if int64(c.MemoryMB)*1024*1024 <= deltaMemoryBytes { //nolint:gosec // bounded by flavor specs
+					if int64(c.RemainingMemoryMB())*1024*1024 <= deltaMemoryBytes { //nolint:gosec // bounded by flavor specs
 						idx = i
 						break
 					}
@@ -269,13 +270,13 @@ func (m *ReservationManager) ApplyCommitmentState(
 				candidate := allCandidates[idx]
 				allCandidates = append(allCandidates[:idx], allCandidates[idx+1:]...)
 
-				candidateMemBytes := int64(candidate.MemoryMB) * 1024 * 1024 //nolint:gosec // bounded by flavor specs
+				candidateMemBytes := int64(candidate.RemainingMemoryMB()) * 1024 * 1024 //nolint:gosec // bounded by flavor specs
 				slotMemoryBytes := candidateMemBytes
 				if slotMemoryBytes > deltaMemoryBytes {
 					slotMemoryBytes = deltaMemoryBytes
 				}
 				slotMemoryMB := uint64(slotMemoryBytes) / (1024 * 1024)
-				reservation, err := m.newPaygReservation(desiredState, nextSlotIndex, candidate, slotMemoryMB, flavorGroup, creator)
+				reservation, err := newPaygReservation(desiredState, nextSlotIndex, candidate, slotMemoryMB, flavorGroup, creator, m.cfg.OwnerObject, m.Scheme())
 				if err != nil {
 					return result, fmt.Errorf("failed to set owner reference on PAYG reservation slot %d: %w", nextSlotIndex, err)
 				}
@@ -548,13 +549,15 @@ func (m *ReservationManager) newReservation(
 // The slot uses the candidate's exact flavor name and the given slotMemoryMB (which may be
 // less than candidate.MemoryMB when the remaining CR delta is smaller than the VM's memory).
 // VCPUs are taken from the flavor group to keep the slot spec consistent.
-func (m *ReservationManager) newPaygReservation(
+func newPaygReservation(
 	state *CommitmentState,
 	slotIndex int,
 	candidate PAYGCandidate,
 	slotMemoryMB uint64,
 	flavorGroup compute.FlavorGroupFeature,
 	creator string,
+	ownerObject client.Object,
+	scheme *runtime.Scheme,
 ) (*v1alpha1.Reservation, error) {
 
 	namePrefix := state.NamePrefix
@@ -613,8 +616,8 @@ func (m *ReservationManager) newPaygReservation(
 		},
 		Spec: spec,
 	}
-	if m.cfg.OwnerObject != nil {
-		if err := controllerutil.SetControllerReference(m.cfg.OwnerObject, reservation, m.Scheme()); err != nil {
+	if ownerObject != nil {
+		if err := controllerutil.SetControllerReference(ownerObject, reservation, scheme); err != nil {
 			return nil, err
 		}
 	}

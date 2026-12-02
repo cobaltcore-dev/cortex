@@ -97,7 +97,7 @@ func vmOnHV(uuid, hvName, flavorName string, memMB uint64) reservations.VM { //n
 	}
 }
 
-func reservationWithAlloc(name, vmUUID string) *v1alpha1.Reservation {
+func reservationWithAlloc(name, vmUUID string, memMB uint64) *v1alpha1.Reservation {
 	return &v1alpha1.Reservation{
 		ObjectMeta: metav1.ObjectMeta{Name: name},
 		Spec: v1alpha1.ReservationSpec{
@@ -107,7 +107,12 @@ func reservationWithAlloc(name, vmUUID string) *v1alpha1.Reservation {
 		Status: v1alpha1.ReservationStatus{
 			CommittedResourceReservation: &v1alpha1.CommittedResourceReservationStatus{
 				Allocation: map[string]v1alpha1.CommittedResourceAllocation{
-					vmUUID: {ObjectRef: corev1.ObjectReference{Name: vmUUID}},
+					vmUUID: {
+						ObjectRef: corev1.ObjectReference{Name: vmUUID},
+						Resources: map[hv1.ResourceName]resource.Quantity{
+							hv1.ResourceMemory: *resource.NewQuantity(int64(memMB)*1024*1024, resource.BinarySI), //nolint:gosec
+						},
+					},
 				},
 			},
 		},
@@ -141,25 +146,35 @@ func TestFilterPaygCandidates(t *testing.T) {
 	fg := testFlavorGroup() // flavors: large=32GiB, medium=16GiB, small=8GiB
 
 	tests := []struct {
-		name      string
-		hv        *hv1.Hypervisor
-		vms       []reservations.VM
-		extraObjs []*v1alpha1.Reservation // reservations with pre-existing allocations
-		wantVMIDs []string                // expected candidate UUIDs in order (largest-first)
-		wantCount int
+		name          string
+		hv            *hv1.Hypervisor
+		vms           []reservations.VM
+		extraObjs     []*v1alpha1.Reservation // reservations with pre-existing allocations
+		wantVMIDs     []string                // expected candidate UUIDs in order (largest-remaining-first)
+		wantCount     int
+		wantRemaining map[string]uint64 // optional: check RemainingMemoryMB per VMID
 	}{
 		{
-			name:      "VM matches project and flavor group, not allocated — included",
-			hv:        hvWithInstances("host-1", "az-1", activeInstance("vm-a")),
-			vms:       []reservations.VM{vmOnHV("vm-a", "host-1", "small", 8192)},
-			wantVMIDs: []string{"vm-a"},
+			name:          "VM matches project and flavor group, not allocated — included",
+			hv:            hvWithInstances("host-1", "az-1", activeInstance("vm-a")),
+			vms:           []reservations.VM{vmOnHV("vm-a", "host-1", "small", 8192)},
+			wantVMIDs:     []string{"vm-a"},
+			wantRemaining: map[string]uint64{"vm-a": 8192},
 		},
 		{
-			name:      "VM already in Reservation.Status.allocation — excluded",
+			name:      "VM fully allocated in Reservation.Status.allocation — excluded",
 			hv:        hvWithInstances("host-1", "az-1", activeInstance("vm-a")),
 			vms:       []reservations.VM{vmOnHV("vm-a", "host-1", "small", 8192)},
-			extraObjs: []*v1alpha1.Reservation{reservationWithAlloc("res-1", "vm-a")},
+			extraObjs: []*v1alpha1.Reservation{reservationWithAlloc("res-1", "vm-a", 8192)},
 			wantCount: 0,
+		},
+		{
+			name:          "VM partially allocated — included with reduced remaining",
+			hv:            hvWithInstances("host-1", "az-1", activeInstance("vm-a")),
+			vms:           []reservations.VM{vmOnHV("vm-a", "host-1", "small", 8192)},
+			extraObjs:     []*v1alpha1.Reservation{reservationWithAlloc("res-1", "vm-a", 4096)},
+			wantVMIDs:     []string{"vm-a"},
+			wantRemaining: map[string]uint64{"vm-a": 4096},
 		},
 		{
 			name:      "VM flavor not in flavor group — excluded",
@@ -186,36 +201,56 @@ func TestFilterPaygCandidates(t *testing.T) {
 			wantCount: 0,
 		},
 		{
-			name: "multiple VMs — unallocated included, allocated excluded, sorted descending by memory",
+			name: "multiple VMs — fully allocated excluded, partial and unallocated included, sorted descending by remaining",
 			hv: hvWithInstances("host-1", "az-1",
 				activeInstance("vm-small"),
 				activeInstance("vm-medium"),
 				activeInstance("vm-large"),
-				activeInstance("vm-allocated"),
+				activeInstance("vm-full"),
+				activeInstance("vm-partial"),
 			),
 			vms: []reservations.VM{
 				vmOnHV("vm-small", "host-1", "small", 8192),
 				vmOnHV("vm-medium", "host-1", "medium", 16384),
 				vmOnHV("vm-large", "host-1", "large", 32768),
-				vmOnHV("vm-allocated", "host-1", "small", 8192),
+				vmOnHV("vm-full", "host-1", "small", 8192),
+				vmOnHV("vm-partial", "host-1", "medium", 16384),
 			},
-			extraObjs: []*v1alpha1.Reservation{reservationWithAlloc("res-1", "vm-allocated")},
-			wantVMIDs: []string{"vm-large", "vm-medium", "vm-small"},
+			extraObjs: []*v1alpha1.Reservation{
+				reservationWithAlloc("res-full", "vm-full", 8192),       // fully consumed
+				reservationWithAlloc("res-partial", "vm-partial", 8192), // half consumed
+			},
+			// remaining: large=32768, medium=16384, partial=8192, small=8192 (partial < small by UUID tie-break)
+			wantVMIDs: []string{"vm-large", "vm-medium", "vm-partial", "vm-small"},
+			wantRemaining: map[string]uint64{
+				"vm-large":   32768,
+				"vm-medium":  16384,
+				"vm-partial": 8192,
+				"vm-small":   8192,
+			},
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			allocatedVMIDs := make(map[string]struct{})
+			allocatedResources := make(map[string]map[hv1.ResourceName]resource.Quantity)
 			for _, res := range tc.extraObjs {
-				if res.Status.CommittedResourceReservation != nil {
-					for vmUUID := range res.Status.CommittedResourceReservation.Allocation {
-						allocatedVMIDs[vmUUID] = struct{}{}
+				if res.Status.CommittedResourceReservation == nil {
+					continue
+				}
+				for vmUUID, alloc := range res.Status.CommittedResourceReservation.Allocation {
+					if allocatedResources[vmUUID] == nil {
+						allocatedResources[vmUUID] = make(map[hv1.ResourceName]resource.Quantity)
+					}
+					for resType, qty := range alloc.Resources {
+						existing := allocatedResources[vmUUID][resType]
+						existing.Add(qty)
+						allocatedResources[vmUUID][resType] = existing
 					}
 				}
 			}
 
-			candidates := filterPaygCandidates(tc.hv.Name, tc.hv, tc.vms, fg, allocatedVMIDs)
+			candidates := filterPaygCandidates(tc.hv.Name, tc.hv, tc.vms, fg, allocatedResources)
 
 			if tc.wantVMIDs != nil {
 				if len(candidates) != len(tc.wantVMIDs) {
@@ -228,6 +263,14 @@ func TestFilterPaygCandidates(t *testing.T) {
 				}
 			} else if len(candidates) != tc.wantCount {
 				t.Errorf("want %d candidates, got %d", tc.wantCount, len(candidates))
+			}
+
+			for _, c := range candidates {
+				if wantRem, ok := tc.wantRemaining[c.VMID]; ok {
+					if c.RemainingMemoryMB() != wantRem {
+						t.Errorf("candidate %q: want RemainingMemoryMB %d, got %d", c.VMID, wantRem, c.RemainingMemoryMB())
+					}
+				}
 			}
 		})
 	}

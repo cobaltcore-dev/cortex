@@ -10,17 +10,22 @@ import (
 	"github.com/cobaltcore-dev/cortex/api/v1alpha1"
 )
 
+// TODO: once all slots use GenerateName, GetNextSlotIndex and GetMaxSlotIndex become unused.
+// Until then, any slot whose name does not end in a plain integer is skipped safely.
 func GetMaxSlotIndex(reservations []v1alpha1.Reservation) int {
 	maxIndex := -1
 	for _, res := range reservations {
 		// Parse slot index from name: "commitment-<uuid>-<index>"
 		parts := strings.Split(res.Name, "-")
-		if len(parts) >= 3 {
-			if index, err := strconv.Atoi(parts[len(parts)-1]); err == nil {
-				if index > maxIndex {
-					maxIndex = index
-				}
-			}
+		if len(parts) < 3 {
+			continue // name does not follow expected pattern; skip safely
+		}
+		index, err := strconv.Atoi(parts[len(parts)-1])
+		if err != nil {
+			continue // last segment is not a plain integer (e.g. GenerateName suffix); skip safely
+		}
+		if index > maxIndex {
+			maxIndex = index
 		}
 	}
 	return maxIndex
