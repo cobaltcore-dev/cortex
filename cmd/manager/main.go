@@ -660,6 +660,9 @@ func main() {
 		crControllerMonitor := commitments.NewCRControllerMonitor(multiclusterClient)
 		metrics.Registry.MustRegister(&crControllerMonitor)
 
+		allocationRatioMonitor := commitments.NewAllocationRatioMonitor(multiclusterClient)
+		metrics.Registry.MustRegister(&allocationRatioMonitor)
+
 		if err := (&commitments.CommittedResourceController{
 			Client:   multiclusterClient,
 			Scheme:   mgr.GetScheme(),

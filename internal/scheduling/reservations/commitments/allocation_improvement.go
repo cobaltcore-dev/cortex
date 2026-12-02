@@ -214,6 +214,14 @@ func (p *slotImprovementPass) runPhase1FillPartially(ctx context.Context) error 
 			continue
 		}
 
+		// Skip if annotation already holds this candidate — the patch would be a no-op and
+		// reconcileAllocations would not be re-triggered, so counting it as progress is wrong.
+		if slot.Annotations[v1alpha1.AnnotationCandidateAllocation] == chosen.VMID {
+			p.logger.V(1).Info("phase 1: annotation already holds candidate, skipping",
+				"slot", slot.Name, "vm", chosen.VMID)
+			continue
+		}
+
 		// Patch annotation so reconcileAllocations can confirm the VM.
 		old := slot.DeepCopy()
 		if slot.Annotations == nil {
@@ -254,6 +262,14 @@ func (p *slotImprovementPass) runPhase2FillSameHost(ctx context.Context) error {
 
 		chosen, committedMB := selectLocalCandidate(hvCandidates, specMB, false)
 		if chosen == nil {
+			continue
+		}
+
+		// Skip if annotation already holds this candidate — the patch would be a no-op and
+		// reconcileAllocations would not be re-triggered, so counting it as progress is wrong.
+		if slot.Annotations[v1alpha1.AnnotationCandidateAllocation] == chosen.VMID {
+			p.logger.V(1).Info("phase 2: annotation already holds candidate, skipping",
+				"slot", slot.Name, "vm", chosen.VMID)
 			continue
 		}
 
