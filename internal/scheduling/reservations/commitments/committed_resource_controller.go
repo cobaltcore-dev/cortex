@@ -160,7 +160,7 @@ func (r *CommittedResourceController) reconcilePending(ctx context.Context, logg
 			cr.Status.StatusSummary = computeStatusSummary(cr.Spec, cr.Status, now.Time)
 			logger.V(1).Info("scheduling status changed, patching", "readySlots", readySlots, "totalSlots", result.TotalSlots, "allocatedMB", allocatedMB)
 			if patchErr := r.Status().Patch(ctx, cr, client.MergeFrom(schedOld)); patchErr != nil {
-				logger.V(1).Info("failed to patch scheduling status", "err", patchErr)
+				return ctrl.Result{}, patchErr
 			}
 		}
 	}
@@ -212,8 +212,6 @@ func (r *CommittedResourceController) reconcilePending(ctx context.Context, logg
 	return ctrl.Result{}, nil
 }
 
-// TODO (#790): after reservation allocation changes (#787/#790), react here with a global view:
-// resize/merge/recreate reservation slots and remap PAYG VMs onto available capacity.
 func (r *CommittedResourceController) reconcileCommitted(ctx context.Context, logger logr.Logger, cr *v1alpha1.CommittedResource) (ctrl.Result, error) {
 	logger.V(1).Info("reconciling committed resource",
 		"generation", cr.Generation,
@@ -286,7 +284,7 @@ func (r *CommittedResourceController) reconcileCommitted(ctx context.Context, lo
 			cr.Status.StatusSummary = computeStatusSummary(cr.Spec, cr.Status, now.Time)
 			logger.V(1).Info("scheduling status changed, patching", "readySlots", readySlots, "totalSlots", result.TotalSlots, "allocatedMB", allocatedMB)
 			if patchErr := r.Status().Patch(ctx, cr, client.MergeFrom(schedOld)); patchErr != nil {
-				logger.V(1).Info("failed to patch scheduling status", "err", patchErr)
+				return ctrl.Result{}, patchErr
 			}
 		}
 	}

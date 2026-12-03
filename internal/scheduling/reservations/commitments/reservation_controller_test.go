@@ -5,6 +5,7 @@ package commitments
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -987,6 +989,127 @@ func TestCommitmentReservationController_InstanceCapacityFromSlotResources(t *te
 			}
 			if gotCPU := captured.InstanceCapacity[hv1.ResourceCPU]; gotCPU.Cmp(wantCPU) != 0 {
 				t.Errorf("InstanceCapacity[cpu]: want %v, got %v", wantCPU.String(), gotCPU.String())
+			}
+		})
+	}
+}
+
+// TestCommitmentReservationController_TraitsFromFlavor verifies that RequiredTraits and
+// RequestedCapabilities are derived from the flavor's extraSpecs, not from Spec.Resources.
+// This is the companion guard to the InstanceCapacity fix: the fix only changed the capacity
+// field; all flavor-driven scheduling constraints must still flow from flavorDetails.
+func TestCommitmentReservationController_TraitsFromFlavor(t *testing.T) {
+	flavorKnowledge := func(extraSpecs map[string]string) *v1alpha1.Knowledge {
+		raw, err := json.Marshal(map[string]any{
+			"features": []map[string]any{{
+				"name": "test-group",
+				"flavors": []map[string]any{{
+					"name":       "test-flavor",
+					"memoryMB":   4096,
+					"vcpus":      2,
+					"extraSpecs": extraSpecs,
+				}},
+			}},
+		})
+		if err != nil {
+			panic(err)
+		}
+		return &v1alpha1.Knowledge{
+			ObjectMeta: metav1.ObjectMeta{Name: "flavor-groups"},
+			Spec: v1alpha1.KnowledgeSpec{
+				SchedulingDomain: v1alpha1.SchedulingDomainNova,
+				Extractor:        v1alpha1.KnowledgeExtractorSpec{Name: "flavor_groups"},
+			},
+			Status: v1alpha1.KnowledgeStatus{
+				Raw:       runtime.RawExtension{Raw: raw},
+				RawLength: 1,
+				Conditions: []metav1.Condition{{
+					Type:   v1alpha1.KnowledgeConditionReady,
+					Status: metav1.ConditionTrue,
+					Reason: "Ready",
+				}},
+			},
+		}
+	}
+
+	tests := []struct {
+		name                 string
+		extraSpecs           map[string]string
+		wantRequiredTraits   []string
+		wantCapabilityHVType string // empty means not expected
+	}{
+		{
+			name:                 "no extra specs: no traits, no capabilities",
+			extraSpecs:           map[string]string{},
+			wantRequiredTraits:   nil,
+			wantCapabilityHVType: "",
+		},
+		{
+			name:                 "required trait from flavor: propagated to request",
+			extraSpecs:           map[string]string{"trait:CUSTOM_TRAIT": "required"},
+			wantRequiredTraits:   []string{"CUSTOM_TRAIT"},
+			wantCapabilityHVType: "",
+		},
+		{
+			name:                 "hypervisor_type capability from flavor: propagated to request",
+			extraSpecs:           map[string]string{"capabilities:hypervisor_type": "CH"},
+			wantRequiredTraits:   nil,
+			wantCapabilityHVType: "CH",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			scheme := newCRTestScheme(t)
+			reservation := &v1alpha1.Reservation{
+				ObjectMeta: ctrl.ObjectMeta{Name: "test-reservation"},
+				Spec: v1alpha1.ReservationSpec{
+					Type: v1alpha1.ReservationTypeCommittedResource,
+					CommittedResourceReservation: &v1alpha1.CommittedResourceReservationSpec{
+						ProjectID:    "test-project",
+						ResourceName: "test-flavor",
+					},
+					Resources: map[hv1.ResourceName]resource.Quantity{
+						hv1.ResourceMemory: resource.MustParse("4Gi"),
+						hv1.ResourceCPU:    resource.MustParse("2"),
+					},
+				},
+			}
+			k8sClient := newCRTestClient(scheme, reservation, flavorKnowledge(tt.extraSpecs),
+				&hv1.Hypervisor{ObjectMeta: metav1.ObjectMeta{Name: "test-host-1"}})
+
+			var captured sched.PlacementRequest
+			reconciler := &CommitmentReservationController{
+				Client:    k8sClient,
+				Scheme:    scheme,
+				Conf:      ReservationControllerConfig{},
+				Scheduler: sched.NewPlacement(capturingPipelineProvider{captured: &captured}, fakeGatherer{}),
+			}
+
+			if _, err := reconciler.Reconcile(context.Background(), ctrl.Request{
+				NamespacedName: types.NamespacedName{Name: reservation.Name},
+			}); err != nil {
+				t.Fatalf("Reconcile() error = %v", err)
+			}
+
+			if tt.wantRequiredTraits != nil {
+				if len(captured.RequiredTraits) != len(tt.wantRequiredTraits) || captured.RequiredTraits[0] != tt.wantRequiredTraits[0] {
+					t.Errorf("RequiredTraits: want %v, got %v", tt.wantRequiredTraits, captured.RequiredTraits)
+				}
+			} else if len(captured.RequiredTraits) != 0 {
+				t.Errorf("RequiredTraits: want none, got %v", captured.RequiredTraits)
+			}
+
+			if tt.wantCapabilityHVType != "" {
+				found := false
+				for _, c := range captured.RequestedCapabilities {
+					if c.Name == "hypervisor_type" && c.Value == tt.wantCapabilityHVType {
+						found = true
+					}
+				}
+				if !found {
+					t.Errorf("RequestedCapabilities: want hypervisor_type=%q, got %v", tt.wantCapabilityHVType, captured.RequestedCapabilities)
+				}
 			}
 		})
 	}

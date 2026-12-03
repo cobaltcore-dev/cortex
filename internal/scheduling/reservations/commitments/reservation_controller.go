@@ -6,6 +6,7 @@ package commitments
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net/http"
 	"reflect"
 	"slices"
@@ -370,7 +371,7 @@ func (r *CommitmentReservationController) reconcileUnplaced(ctx context.Context,
 		ForbiddenTraits:       forbiddenTraits,
 		RequestedCapabilities: schedulerdelegationapi.HypervisorTypeCapability(flavorDetails.ExtraSpecs, false),
 		AcceleratorsRequested: schedulerdelegationapi.RequestsAccelerators(flavorDetails.ExtraSpecs),
-		InstanceCapacity:      res.Spec.Resources,
+		InstanceCapacity:      maps.Clone(res.Spec.Resources),
 		Options: scheduling.Options{
 			ReadOnly:                      false, // mutates state (reservation placement)
 			LockReservations:              true,  // don't unlock CR reservations; finding a slot, not placing a VM
