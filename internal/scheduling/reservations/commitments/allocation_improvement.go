@@ -183,7 +183,11 @@ func improveSlotAllocations(
 		}
 		return fmt.Sprintf("%.0f%%", 100*float64(allocMB)/float64(capMB))
 	}
-	logger.Info("allocation improvement pass complete",
+	logFn := logger.V(1).Info
+	if len(p.updatedSlotsAllocationResources) > 0 {
+		logFn = logger.Info
+	}
+	logFn("allocation improvement pass complete",
 		"annotatedSlots", len(p.updatedSlotsAllocationResources),
 		"totalSlots", totalSlots,
 		"paygCandidates", totalCandidates,
