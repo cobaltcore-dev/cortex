@@ -370,7 +370,7 @@ func (r *CommitmentReservationController) reconcileUnplaced(ctx context.Context,
 		ForbiddenTraits:       forbiddenTraits,
 		RequestedCapabilities: schedulerdelegationapi.HypervisorTypeCapability(flavorDetails.ExtraSpecs, false),
 		AcceleratorsRequested: schedulerdelegationapi.RequestsAccelerators(flavorDetails.ExtraSpecs),
-		InstanceCapacity:      schedulerdelegationapi.CapacityFromVCPUsMemoryMB(flavorDetails.VCPUs, flavorDetails.MemoryMB),
+		InstanceCapacity:      res.Spec.Resources,
 		Options: scheduling.Options{
 			ReadOnly:                      false, // mutates state (reservation placement)
 			LockReservations:              true,  // don't unlock CR reservations; finding a slot, not placing a VM

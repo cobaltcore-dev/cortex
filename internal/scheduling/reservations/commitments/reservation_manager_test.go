@@ -1516,7 +1516,7 @@ func TestNewPaygReservation_CPUScaling(t *testing.T) {
 				t.Errorf("CPU: want %d, got %d", tt.wantCPU, got)
 			}
 
-			wantMemBytes := int64(tt.wantMemoryMB) * 1024 * 1024
+			wantMemBytes := tt.wantMemoryMB * 1024 * 1024
 			memQty := reservation.Spec.Resources[hv1.ResourceMemory]
 			if got := memQty.Value(); got != wantMemBytes {
 				t.Errorf("memory: want %d (%d MiB), got %d", wantMemBytes, tt.wantMemoryMB, got)

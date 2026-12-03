@@ -491,7 +491,7 @@ func (m *ReservationManager) newReservation(
 	// Scale CPU proportionally when the slot covers less than the full flavor memory.
 	// This happens when deltaMemoryBytes is smaller than the smallest available flavor.
 	flavorMemBytes := int64(flavorInGroup.MemoryMB) * 1024 * 1024 //nolint:gosec
-	cpus := int64(flavorInGroup.VCPUs)                             //nolint:gosec // VCPUs from flavor specs, realistically bounded
+	cpus := int64(flavorInGroup.VCPUs)                            //nolint:gosec // VCPUs from flavor specs, realistically bounded
 	if flavorMemBytes > 0 && memoryBytes < flavorMemBytes {
 		cpus = int64(flavorInGroup.VCPUs) * memoryBytes / flavorMemBytes //nolint:gosec
 	}
