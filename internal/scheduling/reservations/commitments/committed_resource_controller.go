@@ -639,7 +639,7 @@ func (r *CommittedResourceController) checkChildReservationStatus(ctx context.Co
 			"condObsGen", condObsGen,
 			"genMatch", condObsGen == res.Generation,
 		)
-		if cond == nil || cond.ObservedGeneration != res.Generation {
+		if cond == nil || cond.ObservedGeneration < res.Generation {
 			// Reservation controller hasn't processed the current generation yet.
 			// The Reservation watch in SetupWithManager re-enqueues this CR when the
 			// reservation status changes; the RequeueAfter is the fallback.

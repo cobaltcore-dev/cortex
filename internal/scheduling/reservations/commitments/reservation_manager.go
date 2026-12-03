@@ -488,7 +488,13 @@ func (m *ReservationManager) newReservation(
 	}
 	name := fmt.Sprintf("%s%d", namePrefix, slotIndex)
 
-	cpus := int64(flavorInGroup.VCPUs) //nolint:gosec // VCPUs from flavor specs, realistically bounded
+	// Scale CPU proportionally when the slot covers less than the full flavor memory.
+	// This happens when deltaMemoryBytes is smaller than the smallest available flavor.
+	flavorMemBytes := int64(flavorInGroup.MemoryMB) * 1024 * 1024 //nolint:gosec
+	cpus := int64(flavorInGroup.VCPUs)                             //nolint:gosec // VCPUs from flavor specs, realistically bounded
+	if flavorMemBytes > 0 && memoryBytes < flavorMemBytes {
+		cpus = int64(flavorInGroup.VCPUs) * memoryBytes / flavorMemBytes //nolint:gosec
+	}
 
 	spec := v1alpha1.ReservationSpec{
 		Type:             v1alpha1.ReservationTypeCommittedResource,
@@ -566,12 +572,19 @@ func newPaygReservation(
 	}
 	name := fmt.Sprintf("%s%d", namePrefix, slotIndex)
 
-	var cpus int64
+	// Find the minimum VCPUs among all flavors in the group with the same memory as this candidate.
+	// Using the floor CPU count for the memory tier ensures the slot spec stays valid when a
+	// replacement VM arrives with a lower CPU:memory ratio than the original.
+	minCPUsForMemory := candidate.CPUCores
 	for _, f := range flavorGroup.Flavors {
-		if f.Name == candidate.FlavorName {
-			cpus = int64(f.VCPUs) //nolint:gosec // VCPUs from flavor specs, realistically bounded
-			break
+		if int64(f.MemoryMB) == int64(candidate.MemoryMB) && int64(f.VCPUs) < minCPUsForMemory { //nolint:gosec
+			minCPUsForMemory = int64(f.VCPUs) //nolint:gosec
 		}
+	}
+	// Scale CPU proportionally to the memory fraction the slot covers.
+	var cpus int64
+	if candidate.MemoryMB > 0 {
+		cpus = minCPUsForMemory * int64(slotMemoryMB) / int64(candidate.MemoryMB) //nolint:gosec
 	}
 
 	memoryBytes := int64(slotMemoryMB) * 1024 * 1024 //nolint:gosec // bounded by CR amount

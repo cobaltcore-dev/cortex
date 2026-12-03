@@ -931,6 +931,67 @@ func TestCommitmentReservationController_DomainNameHint(t *testing.T) {
 	}
 }
 
+// TestCommitmentReservationController_InstanceCapacityFromSlotResources verifies that
+// InstanceCapacity is taken from Spec.Resources, not re-derived from the flavor. PAYG
+// fractional slots can be smaller than the flavor; using the flavor size would cause
+// filter_has_enough_capacity to demand a full-flavor-sized gap on every target host.
+func TestCommitmentReservationController_InstanceCapacityFromSlotResources(t *testing.T) {
+	// test-flavor in newTestFlavorKnowledge() is 4Gi / 2 CPU.
+	tests := []struct {
+		name       string
+		slotMemory string // Spec.Resources memory
+		slotCPU    string // Spec.Resources cpu
+	}{
+		{"full-size slot matches flavor", "4Gi", "2"},
+		{"fractional PAYG slot (2Gi/0CPU)", "2Gi", "0"}, // smaller than flavor; old code used flavor size → wrong
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			scheme := newCRTestScheme(t)
+			reservation := &v1alpha1.Reservation{
+				ObjectMeta: ctrl.ObjectMeta{Name: "test-reservation"},
+				Spec: v1alpha1.ReservationSpec{
+					Type: v1alpha1.ReservationTypeCommittedResource,
+					CommittedResourceReservation: &v1alpha1.CommittedResourceReservationSpec{
+						ProjectID:    "test-project",
+						ResourceName: "test-flavor",
+					},
+					Resources: map[hv1.ResourceName]resource.Quantity{
+						hv1.ResourceMemory: resource.MustParse(tt.slotMemory),
+						hv1.ResourceCPU:    resource.MustParse(tt.slotCPU),
+					},
+				},
+			}
+			k8sClient := newCRTestClient(scheme, reservation, newTestFlavorKnowledge(),
+				&hv1.Hypervisor{ObjectMeta: metav1.ObjectMeta{Name: "test-host-1"}})
+
+			var captured sched.PlacementRequest
+			reconciler := &CommitmentReservationController{
+				Client:    k8sClient,
+				Scheme:    scheme,
+				Conf:      ReservationControllerConfig{},
+				Scheduler: sched.NewPlacement(capturingPipelineProvider{captured: &captured}, fakeGatherer{}),
+			}
+
+			if _, err := reconciler.Reconcile(context.Background(), ctrl.Request{
+				NamespacedName: types.NamespacedName{Name: reservation.Name},
+			}); err != nil {
+				t.Fatalf("Reconcile() error = %v", err)
+			}
+
+			wantMem := resource.MustParse(tt.slotMemory)
+			wantCPU := resource.MustParse(tt.slotCPU)
+			if gotMem := captured.InstanceCapacity[hv1.ResourceMemory]; gotMem.Cmp(wantMem) != 0 {
+				t.Errorf("InstanceCapacity[memory]: want %v, got %v", wantMem.String(), gotMem.String())
+			}
+			if gotCPU := captured.InstanceCapacity[hv1.ResourceCPU]; gotCPU.Cmp(wantCPU) != 0 {
+				t.Errorf("InstanceCapacity[cpu]: want %v, got %v", wantCPU.String(), gotCPU.String())
+			}
+		})
+	}
+}
+
 func TestHvCapacityChangePredicate(t *testing.T) {
 	gib := func(n int64) resource.Quantity { return *resource.NewQuantity(n*1024*1024*1024, resource.BinarySI) }
 	cpu := func(n int64) resource.Quantity { return *resource.NewQuantity(n, resource.DecimalSI) }
