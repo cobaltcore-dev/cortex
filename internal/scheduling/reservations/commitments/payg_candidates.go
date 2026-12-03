@@ -21,11 +21,29 @@ type PAYGCandidate struct {
 	VMID       string
 	HVName     string
 	MemoryMB   uint64 // total VM memory from flavor
+	CPUCores   int64  // total VM CPU cores from flavor
 	FlavorName string // exact flavor of the VM — used directly as the slot ResourceName
 
 	// AllocatedResources is the sum of resources already confirmed in any CR Reservation
 	// Status.Allocation for this VM UUID across all slots in the AZ.
 	AllocatedResources map[hv1.ResourceName]resource.Quantity
+}
+
+// RemainingCPUCores returns CPU cores not yet committed: CPUCores minus whatever is already
+// confirmed in AllocatedResources. Returns CPUCores when AllocatedResources is empty.
+func (c PAYGCandidate) RemainingCPUCores() int64 {
+	if len(c.AllocatedResources) == 0 {
+		return c.CPUCores
+	}
+	allocQty, ok := c.AllocatedResources[hv1.ResourceCPU]
+	if !ok {
+		return c.CPUCores
+	}
+	remaining := c.CPUCores - allocQty.Value()
+	if remaining < 0 {
+		return 0
+	}
+	return remaining
 }
 
 // RemainingMemoryMB returns the uncovered memory in MB: MemoryMB minus whatever is already
@@ -154,10 +172,12 @@ func filterPaygCandidates(
 		}
 	}
 
-	// Build set of flavor names in the group
+	// Build set of flavor names in the group and their CPU core counts.
 	flavorNames := make(map[string]uint64, len(flavorGroup.Flavors))
+	flavorCPUs := make(map[string]int64, len(flavorGroup.Flavors))
 	for _, f := range flavorGroup.Flavors {
 		flavorNames[f.Name] = f.MemoryMB
+		flavorCPUs[f.Name] = int64(f.VCPUs) //nolint:gosec
 	}
 
 	var candidates []PAYGCandidate
@@ -169,15 +189,17 @@ func filterPaygCandidates(
 		if !activeOnHV[vm.UUID] {
 			continue
 		}
+
 		c := PAYGCandidate{
 			VMID:               vm.UUID,
 			HVName:             hvName,
 			MemoryMB:           memMB,
+			CPUCores:           flavorCPUs[vm.FlavorName],
 			FlavorName:         vm.FlavorName,
 			AllocatedResources: allocatedResources[vm.UUID], // nil for unallocated VMs
 		}
 		if c.RemainingMemoryMB() == 0 {
-			continue // fully consumed
+			continue // fully consumed on memory
 		}
 		candidates = append(candidates, c)
 	}

@@ -209,7 +209,12 @@ func (p *slotImprovementPass) runPhase1FillPartially(ctx context.Context) error 
 			continue
 		}
 
-		chosen, committedMB := selectLocalCandidate(hvCandidates, gapMB, true)
+		var requiredCPU int64
+		if cpuQ, ok := slot.Spec.Resources[hv1.ResourceCPU]; ok {
+			requiredCPU = cpuQ.Value()
+		}
+
+		chosen, committedMB := selectLocalCandidate(hvCandidates, gapMB, true, requiredCPU)
 		if chosen == nil {
 			continue
 		}
@@ -235,7 +240,7 @@ func (p *slotImprovementPass) runPhase1FillPartially(ctx context.Context) error 
 		}
 
 		// Patch succeeded: mark VM as partially committed so later iterations see reduced remaining.
-		p.recordCandidateCommitment(chosen.HVName, chosen.VMID, committedMB)
+		p.recordCandidateCommitment(chosen.HVName, chosen.VMID, committedMB, requiredCPU)
 		p.updatedSlotsAllocationResources[slot.Name] = mbToQuantity(committedMB)
 
 		p.logger.V(1).Info("phase 1: annotated partial slot",
@@ -260,7 +265,12 @@ func (p *slotImprovementPass) runPhase2FillSameHost(ctx context.Context) error {
 
 		specMB := slotSpecMB(slot)
 
-		chosen, committedMB := selectLocalCandidate(hvCandidates, specMB, false)
+		var requiredCPU int64
+		if cpuQ, ok := slot.Spec.Resources[hv1.ResourceCPU]; ok {
+			requiredCPU = cpuQ.Value()
+		}
+
+		chosen, committedMB := selectLocalCandidate(hvCandidates, specMB, false, requiredCPU)
 		if chosen == nil {
 			continue
 		}
@@ -286,7 +296,7 @@ func (p *slotImprovementPass) runPhase2FillSameHost(ctx context.Context) error {
 		}
 
 		// Patch succeeded: mark VM as committed so later iterations see reduced remaining.
-		p.recordCandidateCommitment(chosen.HVName, chosen.VMID, committedMB)
+		p.recordCandidateCommitment(chosen.HVName, chosen.VMID, committedMB, requiredCPU)
 		p.updatedSlotsAllocationResources[slot.Name] = mbToQuantity(committedMB)
 
 		p.logger.V(1).Info("phase 2: annotated empty slot",
@@ -355,13 +365,32 @@ func (p *slotImprovementPass) runPhase3GlobalRemapping(ctx context.Context) erro
 
 		slotMB := slotSpecMB(slot)
 
-		// Smallest candidate >= slotMB; fall back to largest.
-		chosenIdx := len(allCandidates) - 1
+		var requiredCPU int64
+		if cpuQ, ok := slot.Spec.Resources[hv1.ResourceCPU]; ok {
+			requiredCPU = cpuQ.Value()
+		}
+
+		// Smallest candidate >= slotMB that also satisfies the CPU gate; fall back to largest.
+		chosenIdx := -1
+		for i := len(allCandidates) - 1; i >= 0; i-- {
+			if requiredCPU == 0 || allCandidates[i].RemainingCPUCores() >= requiredCPU {
+				chosenIdx = i // track largest eligible as fallback
+				break
+			}
+		}
 		for i, c := range allCandidates {
+			if requiredCPU > 0 && c.RemainingCPUCores() < requiredCPU {
+				continue
+			}
 			if c.RemainingMemoryMB() >= slotMB {
 				chosenIdx = i
 				break
 			}
+		}
+		if chosenIdx < 0 {
+			p.logger.V(1).Info("phase 3: no eligible candidate for stranded slot (CPU gate)",
+				"slot", slot.Name, "slotMB", slotMB, "requiredCPU", requiredCPU)
+			continue
 		}
 		chosen := allCandidates[chosenIdx]
 
@@ -390,7 +419,7 @@ func (p *slotImprovementPass) runPhase3GlobalRemapping(ctx context.Context) erro
 		// Track new slot so GetNextSlotIndex won't reuse its index.
 		allSlots = append(allSlots, *newSlot)
 		p.updatedSlotsAllocationResources[newSlot.Name] = mbToQuantity(committedMB)
-		p.recordCandidateCommitment(chosen.HVName, chosen.VMID, committedMB)
+		p.recordCandidateCommitment(chosen.HVName, chosen.VMID, committedMB, requiredCPU)
 
 		// Remove chosen from flat list; remaining can only shrink so the list stays sorted.
 		allCandidates = append(allCandidates[:chosenIdx], allCandidates[chosenIdx+1:]...)
@@ -404,9 +433,9 @@ func (p *slotImprovementPass) runPhase3GlobalRemapping(ctx context.Context) erro
 	return nil
 }
 
-// recordCandidateCommitment marks committedMB of VM memory as allocated in the candidate index,
-// so subsequent iterations within the same pass see the reduced remaining capacity.
-func (p *slotImprovementPass) recordCandidateCommitment(hvName, vmID string, committedMB uint64) {
+// recordCandidateCommitment marks committedMB of VM memory and committedCPU of CPU as allocated
+// in the candidate index, so subsequent iterations within the same pass see reduced remaining capacity.
+func (p *slotImprovementPass) recordCandidateCommitment(hvName, vmID string, committedMB uint64, committedCPU int64) {
 	c := p.candidatesByHV[hvName][vmID]
 	if c.AllocatedResources == nil {
 		c.AllocatedResources = make(map[hv1.ResourceName]resource.Quantity)
@@ -414,19 +443,29 @@ func (p *slotImprovementPass) recordCandidateCommitment(hvName, vmID string, com
 	q := c.AllocatedResources[hv1.ResourceMemory]
 	q.Add(mbToQuantity(committedMB))
 	c.AllocatedResources[hv1.ResourceMemory] = q
+	if committedCPU > 0 {
+		cpuQ := c.AllocatedResources[hv1.ResourceCPU]
+		cpuQ.Add(*resource.NewQuantity(committedCPU, resource.DecimalSI))
+		c.AllocatedResources[hv1.ResourceCPU] = cpuQ
+	}
 	p.candidatesByHV[hvName][vmID] = c
 }
 
 // selectLocalCandidate picks the best candidate from hvCandidates for the given targetMB.
 // ascending=true: smallest candidate >= targetMB; fallback largest.
 // ascending=false: largest candidate <= targetMB; fallback smallest.
-// Returns nil if hvCandidates is empty or all candidates have zero remaining.
-func selectLocalCandidate(hvCandidates map[string]PAYGCandidate, targetMB uint64, ascending bool) (candidate *PAYGCandidate, committedMB uint64) {
+// requiredCPU: if > 0, only candidates with RemainingCPUCores() >= requiredCPU are eligible.
+// Returns nil if hvCandidates is empty, all candidates have zero remaining, or none satisfy the CPU gate.
+func selectLocalCandidate(hvCandidates map[string]PAYGCandidate, targetMB uint64, ascending bool, requiredCPU int64) (candidate *PAYGCandidate, committedMB uint64) {
 	var candidates []PAYGCandidate
 	for _, c := range hvCandidates {
-		if c.RemainingMemoryMB() > 0 {
-			candidates = append(candidates, c)
+		if c.RemainingMemoryMB() == 0 {
+			continue
 		}
+		if requiredCPU > 0 && c.RemainingCPUCores() < requiredCPU {
+			continue
+		}
+		candidates = append(candidates, c)
 	}
 	if len(candidates) == 0 {
 		return nil, 0

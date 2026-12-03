@@ -442,7 +442,7 @@ func TestScanAZForPaygCandidates(t *testing.T) {
 // Tests: selectLocalCandidate — CPU gate
 // ============================================================================
 
-func paygCandidateWithCPU(vmID, hvName, flavorName string, totalMB uint64, totalCPU, allocatedMB uint64, allocatedCPU int64) PAYGCandidate {
+func paygCandidateWithCPU(vmID, hvName, flavorName string, totalMB, totalCPU, allocatedMB uint64, allocatedCPU int64) PAYGCandidate { //nolint:unparam
 	c := PAYGCandidate{
 		VMID:       vmID,
 		HVName:     hvName,
