@@ -200,7 +200,7 @@ spec:
           time the service will have a less recent view of the datacenter.
 
     - alert: CortexManilaSyncObjectsDroppedToZero
-      expr: cortex_sync_objects{service="cortex-manila-metrics"} == 0 and (cortex_sync_objects{service="cortex-manila-metrics"} offset 1h > 0)
+      expr: cortex_sync_objects{service="cortex-manila-metrics"} == 0 and (max_over_time(cortex_sync_objects{service="cortex-manila-metrics"}[1w]) > 0)
       for: 60m
       labels:
 {{- if .Values.alerts.persesDashboardBaseURL }}
