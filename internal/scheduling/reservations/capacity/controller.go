@@ -108,16 +108,18 @@ type Reconciler struct {
 	vmSource  reservations.VMSource
 	scheduler *sched.Placement
 	config    Config
+	monitor   *Monitor
 
 	lastReconcileAt time.Time
 }
 
-func NewController(c client.Client, config Config, vmSource reservations.VMSource, scheduler *sched.Placement) *Reconciler {
+func NewController(c client.Client, config Config, vmSource reservations.VMSource, scheduler *sched.Placement, monitor *Monitor) *Reconciler {
 	return &Reconciler{
 		client:    c,
 		vmSource:  vmSource,
 		scheduler: scheduler,
 		config:    config,
+		monitor:   monitor,
 	}
 }
 
@@ -203,7 +205,8 @@ type probeGroupResult struct {
 	allFresh           bool
 	smallestCandidates []string
 	// smallestTotalCandidates are the smallest flavor's empty-datacenter candidates: every host
-	// eligible for the group in this AZ, including fully occupied ones. Used for InstalledRawCapacity.
+	// eligible for the group in this AZ, including fully occupied ones. Used for InstalledRawCapacity
+	// and GC drift detection.
 	smallestTotalCandidates []string
 	committedCapacity       int64
 }
@@ -257,8 +260,18 @@ func (c *Reconciler) reconcileAll(ctx context.Context) error {
 
 	usageByKey := c.computeVMUsage(ctx, flavorGroups, hvList.Items)
 
+	var crReservations []v1alpha1.Reservation
+	var crResList v1alpha1.ReservationList
+	if err := c.client.List(ctx, &crResList, client.MatchingLabels{
+		v1alpha1.LabelReservationType: v1alpha1.ReservationTypeLabelCommittedResource,
+	}); err != nil {
+		logger.Error(err, "failed to list committed-resource reservations, GC drift detection will be skipped this cycle")
+	} else {
+		crReservations = crResList.Items
+	}
+
 	for _, az := range azs {
-		c.reconcileAZ(ctx, az, flavorGroups, hvByName, blockedByReservations, committedByGroupAZ, failoverByGroupAZ, usageByKey)
+		c.reconcileAZ(ctx, az, flavorGroups, hvByName, blockedByReservations, committedByGroupAZ, failoverByGroupAZ, usageByKey, crReservations)
 	}
 
 	logger.Info("capacity reconcile cycle completed",
@@ -527,6 +540,7 @@ func (c *Reconciler) reconcileAZ(
 	committedByGroupAZ map[vmUsageKey]map[string]int64,
 	failoverByGroupAZ map[vmUsageKey]map[string]int64,
 	usageByKey map[vmUsageKey]vmUsage,
+	reservations []v1alpha1.Reservation,
 ) {
 
 	logger := LoggerFromContext(ctx)
@@ -616,6 +630,10 @@ func (c *Reconciler) reconcileAZ(
 			logger.Error(err, "failed to write FlavorGroupCapacity CRD",
 				"flavorGroup", r.groupName, "az", az)
 		}
+	}
+
+	if c.config.EnableGCOutdatedCRSlots {
+		c.gcDriftedCRSlots(ctx, results, az, hvByName, reservations, logger)
 	}
 }
 
@@ -1070,9 +1088,94 @@ func (c *Reconciler) sumCommittedCapacity(ctx context.Context, groupName, az str
 	return total, nil
 }
 
+// gcDriftedCRSlots deletes committed-resource reservation slots that are placed on hosts
+// no longer structurally allowed for their flavor group. It is called once per AZ from
+// reconcileAZ after all probeGroup results are ready.
+//
+// A slot is deleted when: Status.Host is set, its flavor group is known, the host is in
+// this AZ, and the host is NOT in the flavor group's empty-datacenter allowed host set
+// (smallestTotalCandidates). Fail-open: groups where allFresh=false or
+// smallestTotalCandidates is nil are skipped, never deleted. Returns the number of slots deleted.
+func (c *Reconciler) gcDriftedCRSlots(
+	ctx context.Context,
+	results []probeGroupResult,
+	az string,
+	hvByName map[string]hv1.Hypervisor,
+	reservations []v1alpha1.Reservation,
+	logger logr.Logger,
+) int {
+	// Build allowed-host sets per group from the empty-datacenter probe.
+	// Only include groups where data is fresh — fail open otherwise.
+	allowedByGroup := make(map[string]map[string]struct{}, len(results))
+	for _, r := range results {
+		if !r.allFresh || r.smallestTotalCandidates == nil {
+			continue
+		}
+		set := make(map[string]struct{}, len(r.smallestTotalCandidates))
+		for _, h := range r.smallestTotalCandidates {
+			set[h] = struct{}{}
+		}
+		allowedByGroup[r.groupName] = set
+	}
+	if len(allowedByGroup) == 0 {
+		return 0
+	}
+
+	// Pre-initialize the counter for every group being processed so the metric is visible
+	// at zero as soon as the GC flag is active, even when no slots are deleted this cycle.
+	if c.monitor != nil {
+		for groupName := range allowedByGroup {
+			c.monitor.InitDriftedCRSlotGCMetric(groupName, az)
+		}
+	}
+
+	deleted := 0
+	for i := range reservations {
+		res := &reservations[i]
+		host := res.Status.Host
+		if host == "" {
+			continue // not yet placed
+		}
+		if res.Spec.CommittedResourceReservation == nil {
+			continue
+		}
+		group := res.Spec.CommittedResourceReservation.ResourceGroup
+		if group == "" {
+			continue
+		}
+		allowed, ok := allowedByGroup[group]
+		if !ok {
+			continue // fail open: host set unavailable for this group
+		}
+		// Only handle slots whose host belongs to this AZ.
+		hv, hvOK := hvByName[host]
+		if !hvOK {
+			continue // host unknown, skip
+		}
+		if hv.Labels["topology.kubernetes.io/zone"] != az {
+			continue // handled by the other AZ's reconcile pass
+		}
+		if _, hostOK := allowed[host]; hostOK {
+			continue // host is structurally allowed
+		}
+		logger.Info("gc: deleting drifted CR reservation slot — host not in flavor group allowed set",
+			"reservation", res.Name, "flavorGroup", group, "host", host, "az", az)
+		if err := c.client.Delete(ctx, res); client.IgnoreNotFound(err) != nil {
+			logger.Error(err, "gc: failed to delete drifted CR reservation slot", "reservation", res.Name)
+			continue
+		}
+		if c.monitor != nil {
+			c.monitor.RecordDriftedCRSlotGCd(group, az)
+		}
+		deleted++
+	}
+	if deleted > 0 {
+		logger.Info("gc: drifted CR reservation slots deleted", "az", az, "count", deleted)
+	}
+	return deleted
+}
+
 // resMapToQuantity converts a raw resource map to a map[string]resource.Quantity.
-// Keys are passed through unchanged — ResourceMemory == string(CommittedResourceTypeMemory)
-// and ResourceCores == string(CommittedResourceTypeCores) by design.
 func resMapToQuantity(res map[string]int64) map[string]resource.Quantity {
 	if len(res) == 0 {
 		return nil
