@@ -65,9 +65,12 @@ func computeStatusSummary(spec v1alpha1.CommittedResourceSpec, status v1alpha1.C
 			}
 		}
 		parts = append(parts, billing)
+	}
 
-		// Scheduling perspective: slot placement and confirmed allocation ratio.
-		if s := status.Scheduling; s != nil {
+	// Scheduling perspective: slot placement and confirmed allocation ratio.
+	// Shown during both Reserving (placement in progress) and Accepted.
+	if reason == v1alpha1.CommittedResourceReasonAccepted || reason == v1alpha1.CommittedResourceReasonReserving {
+		if s := status.Scheduling; s != nil && s.TotalSlots > 0 {
 			scheduling := fmt.Sprintf("scheduling: %d/%d slots", s.ReadySlots, s.TotalSlots)
 			if used, ok := s.UsedResources["memory"]; ok && spec.Amount.Value() > 0 {
 				scheduling += fmt.Sprintf(" %d%% allocated", 100*used.Value()/spec.Amount.Value())
