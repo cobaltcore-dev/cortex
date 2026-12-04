@@ -674,7 +674,12 @@ func TestApplyCommitmentState_PAYG(t *testing.T) {
 				// Different commitment UUID so Phase 1 doesn't count it against our delta.
 				func() v1alpha1.Reservation {
 					s := withAZ(newTestCRSlot("other-cr-0", 8, hvName, "test-group",
-						map[string]v1alpha1.CommittedResourceAllocation{vmUUID: {ObjectRef: corev1.ObjectReference{Name: vmUUID}}}), az)
+						map[string]v1alpha1.CommittedResourceAllocation{vmUUID: {
+							ObjectRef: corev1.ObjectReference{Name: vmUUID},
+							Resources: map[hv1.ResourceName]resource.Quantity{
+								hv1.ResourceMemory: *resource.NewQuantity(8*1024*1024*1024, resource.BinarySI),
+							},
+						}}), az)
 					s.Spec.CommittedResourceReservation.CommitmentUUID = "other-uuid"
 					return s
 				}(),
@@ -1129,6 +1134,14 @@ func TestNewReservation_SelectsAppropriateFlavor(t *testing.T) {
 			expectedName:  "large",
 			expectedCores: 16,
 		},
+		{
+			// delta < smallest flavor memory → selectFlavor falls back to the smallest flavor
+			// but sets memoryBytes = delta (not flavor size), triggering proportional CPU scaling.
+			name:          "sub-flavor slot: delta smaller than smallest flavor — CPU scaled proportionally to memory fraction",
+			deltaMemory:   4 * 1024 * 1024 * 1024, // 4 GiB < smallest (8 GiB)
+			expectedName:  "small",
+			expectedCores: 2, // 4 vCPUs × (4 GiB / 8 GiB) = 2
+		},
 	}
 
 	for _, tt := range tests {
@@ -1380,6 +1393,157 @@ func TestSelectFlavor(t *testing.T) {
 			wantBytes := tt.wantMemoryMiB * 1024 * 1024
 			if memoryBytes != wantBytes {
 				t.Errorf("memoryBytes: want %d, got %d", wantBytes, memoryBytes)
+			}
+		})
+	}
+}
+
+// ============================================================================
+// Tests: newPaygReservation — proportional CPU slot sizing
+// ============================================================================
+
+func TestNewPaygReservation_CPUScaling(t *testing.T) {
+	state := &CommitmentState{
+		CommitmentUUID:  "test-uuid",
+		ProjectID:       "project-1",
+		FlavorGroupName: "test-group",
+		NamePrefix:      "test-slot-",
+	}
+
+	tests := []struct {
+		name         string
+		candidate    PAYGCandidate
+		slotMemoryMB uint64
+		flavorGroup  compute.FlavorGroupFeature
+		wantCPU      int64
+		wantMemoryMB int64
+	}{
+		{
+			// Slot covers 100% of the VM memory: CPU = minCPUsForMemory (no scaling).
+			name: "full-slot: slot = VM memory, CPU = full minCPUsForMemory",
+			candidate: PAYGCandidate{
+				VMID:       "vm-1",
+				HVName:     "host-1",
+				MemoryMB:   8192,
+				CPUCores:   4,
+				FlavorName: "small",
+			},
+			slotMemoryMB: 8192,
+			flavorGroup: compute.FlavorGroupFeature{
+				Name: "test-group",
+				Flavors: []compute.FlavorInGroup{
+					{Name: "small", VCPUs: 4, MemoryMB: 8192},
+				},
+			},
+			wantCPU:      4, // 4 * 8192/8192 = 4
+			wantMemoryMB: 8192,
+		},
+		{
+			// Slot covers 50% of the VM memory: CPU = minCPUsForMemory / 2.
+			name: "half-slot: slot = 50% VM memory, CPU halved",
+			candidate: PAYGCandidate{
+				VMID:       "vm-1",
+				HVName:     "host-1",
+				MemoryMB:   8192,
+				CPUCores:   4,
+				FlavorName: "small",
+			},
+			slotMemoryMB: 4096, // 50% of 8192 MiB
+			flavorGroup: compute.FlavorGroupFeature{
+				Name: "test-group",
+				Flavors: []compute.FlavorInGroup{
+					{Name: "small", VCPUs: 4, MemoryMB: 8192},
+				},
+			},
+			wantCPU:      2, // 4 * 4096/8192 = 2
+			wantMemoryMB: 4096,
+		},
+		{
+			// Single flavor at this memory tier: minCPUsForMemory = candidate.CPUCores.
+			// Scaling is purely proportional (minCPUs * slotMem / vmMem).
+			name: "single-flavor group: minCPUsForMemory = candidate.CPUCores; scaling proportional",
+			candidate: PAYGCandidate{
+				VMID:       "vm-1",
+				HVName:     "host-1",
+				MemoryMB:   16384,
+				CPUCores:   8,
+				FlavorName: "medium",
+			},
+			slotMemoryMB: 8192, // 50% of 16384 MiB
+			flavorGroup: compute.FlavorGroupFeature{
+				Name: "test-group",
+				Flavors: []compute.FlavorInGroup{
+					{Name: "medium", VCPUs: 8, MemoryMB: 16384},
+				},
+			},
+			wantCPU:      4, // 8 * 8192/16384 = 4
+			wantMemoryMB: 8192,
+		},
+		{
+			// Two flavors share the same memory tier but differ in CPU count.
+			// minCPUsForMemory = the lower count (c60_m1920 = 60), not candidate's (c120_m1920 = 120).
+			// 960 GiB slot on a 1920 GiB VM: 60 * 983040/1966080 = 30.
+			name: "heterogeneous group: same memory, lower-CPU flavor drives minCPUsForMemory; 960 GiB slot → 30 CPUs",
+			candidate: PAYGCandidate{
+				VMID:       "vm-1",
+				HVName:     "host-1",
+				MemoryMB:   1966080, // 1920 GiB in MiB
+				CPUCores:   120,
+				FlavorName: "c120_m1920",
+			},
+			slotMemoryMB: 983040, // 960 GiB in MiB
+			flavorGroup: compute.FlavorGroupFeature{
+				Name: "test-group",
+				Flavors: []compute.FlavorInGroup{
+					{Name: "c120_m1920", VCPUs: 120, MemoryMB: 1966080},
+					{Name: "c60_m1920", VCPUs: 60, MemoryMB: 1966080},
+				},
+			},
+			wantCPU:      30, // min(120, 60)=60; 60 * 983040/1966080 = 30
+			wantMemoryMB: 983040,
+		},
+		{
+			// VM has 8 CPU total but 6 already allocated → RemainingCPUCores=2.
+			// Proportional for a full slot would be 8; availableCPU cap wins: 2.
+			name: "availableCPU cap: remaining CPU less than proportional → slot CPU capped at remaining",
+			candidate: PAYGCandidate{
+				VMID:       "vm-1",
+				HVName:     "host-1",
+				MemoryMB:   8192,
+				CPUCores:   8,
+				FlavorName: "small",
+				AllocatedResources: map[hv1.ResourceName]resource.Quantity{
+					hv1.ResourceCPU: *resource.NewQuantity(6, resource.DecimalSI),
+				},
+			},
+			slotMemoryMB: 8192, // full slot → proportional would be 8
+			flavorGroup: compute.FlavorGroupFeature{
+				Name: "test-group",
+				Flavors: []compute.FlavorInGroup{
+					{Name: "small", VCPUs: 8, MemoryMB: 8192},
+				},
+			},
+			wantCPU:      2, // RemainingCPUCores=2 < proportional=8 → capped at 2
+			wantMemoryMB: 8192,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			reservation, err := newPaygReservation(state, 0, tt.candidate, tt.slotMemoryMB, tt.candidate.RemainingCPUCores(), tt.flavorGroup, "test", nil, nil)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			cpuQty := reservation.Spec.Resources[hv1.ResourceCPU]
+			if got := cpuQty.Value(); got != tt.wantCPU {
+				t.Errorf("CPU: want %d, got %d", tt.wantCPU, got)
+			}
+
+			wantMemBytes := tt.wantMemoryMB * 1024 * 1024
+			memQty := reservation.Spec.Resources[hv1.ResourceMemory]
+			if got := memQty.Value(); got != wantMemBytes {
+				t.Errorf("memory: want %d (%d MiB), got %d", wantMemBytes, tt.wantMemoryMB, got)
 			}
 		})
 	}

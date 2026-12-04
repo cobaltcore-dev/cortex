@@ -80,19 +80,19 @@ func TestComputeStatusSummary(t *testing.T) {
 			name:   "Accepted, 3 VMs, exp in hours",
 			spec:   makeSpec("2Gi", "fg1", "az1", in(4*time.Hour+30*time.Minute)),
 			status: makeStatus(v1alpha1.CommittedResourceReasonAccepted, ptr(makeSpec("2Gi", "fg1", "az1", in(4*time.Hour+30*time.Minute))), []string{"a", "b", "c"}),
-			want:   "Accepted · 3 VMs · exp in 4h 30m",
+			want:   "Accepted · billing: 3 VMs · exp in 4h 30m",
 		},
 		{
 			name:   "Accepted, 1 VM, singular",
 			spec:   makeSpec("2Gi", "fg1", "az1", in(25*time.Hour+2*time.Minute)),
 			status: makeStatus(v1alpha1.CommittedResourceReasonAccepted, ptr(makeSpec("2Gi", "fg1", "az1", in(25*time.Hour+2*time.Minute))), []string{"a"}),
-			want:   "Accepted · 1 VM · exp in 1d 1h",
+			want:   "Accepted · billing: 1 VM · exp in 1d 1h",
 		},
 		{
 			name:   "Accepted, 0 VMs, no expiry",
 			spec:   makeSpec("2Gi", "fg1", "az1", nil),
 			status: makeStatus(v1alpha1.CommittedResourceReasonAccepted, ptr(makeSpec("2Gi", "fg1", "az1", nil)), nil),
-			want:   "Accepted · 0 VMs · no expiry",
+			want:   "Accepted · billing: 0 VMs · no expiry",
 		},
 		{
 			name: "Accepted with amount diff",
@@ -100,7 +100,7 @@ func TestComputeStatusSummary(t *testing.T) {
 			status: makeStatus(v1alpha1.CommittedResourceReasonAccepted,
 				ptr(makeSpec("2Gi", "fg1", "az1", in(3*24*time.Hour+2*time.Hour))),
 				[]string{"a", "b", "c"}),
-			want: "Accepted (amount 2Gi→5Gi) · 3 VMs · exp in 3d 2h",
+			want: "Accepted (amount 2Gi→5Gi) · billing: 3 VMs · exp in 3d 2h",
 		},
 		{
 			name: "Accepted with az and fg diff",
@@ -111,7 +111,7 @@ func TestComputeStatusSummary(t *testing.T) {
 			status: makeStatus(v1alpha1.CommittedResourceReasonAccepted,
 				ptr(makeSpec("2Gi", "fg1", "az1", nil)),
 				[]string{"a"}),
-			want: "Accepted (fg fg1→fg2; az az1→az2) · 1 VM · no expiry",
+			want: "Accepted (fg fg1→fg2; az az1→az2) · billing: 1 VM · no expiry",
 		},
 		{
 			name:   "Reserving with expiry",
@@ -171,19 +171,19 @@ func TestComputeStatusSummary(t *testing.T) {
 			name:   "expired EndTime shows expired",
 			spec:   makeSpec("2Gi", "fg1", "az1", in(-time.Hour)),
 			status: makeStatus(v1alpha1.CommittedResourceReasonAccepted, ptr(makeSpec("2Gi", "fg1", "az1", in(-time.Hour))), []string{"a"}),
-			want:   "Accepted · 1 VM · expired",
+			want:   "Accepted · billing: 1 VM · expired",
 		},
 		{
 			name:   "sub-minute expiry shows seconds",
 			spec:   makeSpec("2Gi", "fg1", "az1", in(18*time.Second)),
 			status: makeStatus(v1alpha1.CommittedResourceReasonAccepted, ptr(makeSpec("2Gi", "fg1", "az1", in(18*time.Second))), nil),
-			want:   "Accepted · 0 VMs · exp in 18s",
+			want:   "Accepted · billing: 0 VMs · exp in 18s",
 		},
 		{
 			name:   "sub-hour expiry shows minutes and seconds",
 			spec:   makeSpec("2Gi", "fg1", "az1", in(23*time.Minute+5*time.Second)),
 			status: makeStatus(v1alpha1.CommittedResourceReasonAccepted, ptr(makeSpec("2Gi", "fg1", "az1", in(23*time.Minute+5*time.Second))), nil),
-			want:   "Accepted · 0 VMs · exp in 23m 5s",
+			want:   "Accepted · billing: 0 VMs · exp in 23m 5s",
 		},
 	}
 

@@ -291,6 +291,8 @@ cortex-scheduling-controllers:
       requeueIntervalRetry: "1m"
       # Maximum back-off interval cap for the exponential retry delay
       maxRequeueInterval: "30m"
+      # How often the reconciler re-runs for allocation remapping which includes payg VM scans, reservation slot re-sizing
+      allocationsResizingReconcileInterval: "120m"
       # Pause between consecutive Reservation CRD creates to spread scheduler load; 0 disables
       slotCreationDelay: "0ms"
       # Max Reservation CRDs per CommittedResource on the API path; 0 disables the limit

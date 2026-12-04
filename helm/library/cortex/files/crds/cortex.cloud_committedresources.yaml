@@ -30,12 +30,12 @@ spec:
     - jsonPath: .spec.amount
       name: Amount
       type: string
-    - jsonPath: .status.usedResources.memory
-      name: UsedMemory
+    - jsonPath: .status.scheduling.usedResources.memory
+      name: Alloc_Memory
       priority: 1
       type: string
-    - jsonPath: .status.usedResources.cpu
-      name: UsedCPU
+    - jsonPath: .status.billing.usedResources.memory
+      name: Billing_Alloc_Memory
       priority: 1
       type: string
     - jsonPath: .spec.state
@@ -52,6 +52,10 @@ spec:
       name: Status
       priority: 1
       type: string
+    - jsonPath: .status.lastAllocationImprovementAt
+      name: LastAllocationRefined
+      priority: 1
+      type: date
     name: v1alpha1
     schema:
       openAPIV3Schema:
@@ -365,6 +369,12 @@ spec:
                   - type
                   type: object
                 type: array
+              lastAllocationImprovementAt:
+                description: |-
+                  LastAllocationImprovementAt is when the allocation improvement pass last ran for this resource.
+                  Written by the CR controller; used to gate the AllocationImprovementInterval cooldown.
+                format: date-time
+                type: string
               lastReconcileAt:
                 description: LastReconcileAt is when the controller last ran its reconcile
                   loop for this resource.
@@ -376,6 +386,38 @@ spec:
                   LastUsageReconcileAt is when the usage reconciler last updated AssignedInstances and UsedResources.
                 format: date-time
                 type: string
+              scheduling:
+                description: Scheduling holds the computed slot placement state for
+                  this commitment.
+                properties:
+                  lastReconcileAt:
+                    description: LastReconcileAt is when this status was last written.
+                    format: date-time
+                    type: string
+                  readySlots:
+                    description: ReadySlots is the number of Reservation slots currently
+                      placed and ready.
+                    format: int32
+                    type: integer
+                  totalSlots:
+                    description: TotalSlots is the total number of Reservation slots
+                      for this commitment.
+                    format: int32
+                    type: integer
+                  usedResources:
+                    additionalProperties:
+                      anyOf:
+                      - type: integer
+                      - type: string
+                      pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                      x-kubernetes-int-or-string: true
+                    description: UsedResources is the total resource allocation confirmed
+                      across all Reservation slots.
+                    type: object
+                required:
+                - readySlots
+                - totalSlots
+                type: object
               statusSummary:
                 description: |-
                   StatusSummary is a compact human-readable summary for kubectl wide view.

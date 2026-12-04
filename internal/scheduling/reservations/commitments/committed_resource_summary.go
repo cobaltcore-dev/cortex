@@ -46,16 +46,36 @@ func computeStatusSummary(spec v1alpha1.CommittedResourceSpec, status v1alpha1.C
 		parts = append(parts, msg)
 	}
 
-	// VM count — only meaningful once placement is accepted.
+	// VM count and used memory — only meaningful once placement is accepted.
 	if reason == v1alpha1.CommittedResourceReasonAccepted {
+		// Billing perspective: assigned VMs and memory utilisation ratio.
+		billing := "billing: "
 		n := 0
 		if status.Billing != nil {
 			n = len(status.Billing.AssignedInstances)
 		}
 		if n == 1 {
-			parts = append(parts, "1 VM")
+			billing += "1 VM"
 		} else {
-			parts = append(parts, fmt.Sprintf("%d VMs", n))
+			billing += fmt.Sprintf("%d VMs", n)
+		}
+		if status.Billing != nil {
+			if used, ok := status.Billing.UsedResources["memory"]; ok && spec.Amount.Value() > 0 {
+				billing += fmt.Sprintf(" %d%% allocated", 100*used.Value()/spec.Amount.Value())
+			}
+		}
+		parts = append(parts, billing)
+	}
+
+	// Scheduling perspective: slot placement and confirmed allocation ratio.
+	// Shown during both Reserving (placement in progress) and Accepted.
+	if reason == v1alpha1.CommittedResourceReasonAccepted || reason == v1alpha1.CommittedResourceReasonReserving {
+		if s := status.Scheduling; s != nil && s.TotalSlots > 0 {
+			scheduling := fmt.Sprintf("scheduling: %d/%d slots", s.ReadySlots, s.TotalSlots)
+			if used, ok := s.UsedResources["memory"]; ok && spec.Amount.Value() > 0 {
+				scheduling += fmt.Sprintf(" %d%% allocated", 100*used.Value()/spec.Amount.Value())
+			}
+			parts = append(parts, scheduling)
 		}
 	}
 

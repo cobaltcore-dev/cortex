@@ -145,9 +145,7 @@
   "prHourlyLimit": 0,
   "timezone": "Europe/Berlin",
   "schedule": [
-    "after 6pm every weekday",
-    "every weekend",
-    "before 8am every weekday"
+    "before 10am on monday"
   ],
   "vulnerabilityAlerts": {
     "schedule": [

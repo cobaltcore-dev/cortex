@@ -129,6 +129,11 @@ type CommittedResourceControllerConfig struct {
 	// allowing PAYG VM remapping and re-sizing to be retried. A zero value disables TTL expiry.
 	NoHostsFoundTTL metav1.Duration `json:"noHostsFoundTTL,omitempty"`
 
+	// AllocationImprovementInterval is the minimum time between consecutive allocation improvement
+	// passes for the same CommittedResource. Maps to the allocationsResizingReconcileInterval helm value.
+	// 0 disables the improvement pass entirely.
+	AllocationImprovementInterval metav1.Duration `json:"allocationsResizingReconcileInterval,omitempty"`
+
 	// FlavorGroupResourceConfig maps flavor group IDs to resource flag configs; "*" acts as catch-all.
 	// Not read from JSON — populated by the caller in main.go from the shared APIConfig.
 	FlavorGroupResourceConfig map[string]FlavorGroupResourcesConfig

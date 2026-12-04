@@ -17,6 +17,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 )
@@ -257,11 +258,11 @@ func (m *ReservationManager) ApplyCommitmentState(
 			sortCandidatesDesc(allCandidates)
 
 			for deltaMemoryBytes > 0 && len(allCandidates) > 0 {
-				// Largest candidate that fits the delta (candidates sorted descending).
+				// Largest remaining candidate that fits the delta (candidates sorted descending by RemainingMemoryMB).
 				// If none fit, pick the smallest to minimize waste on the undersized slot.
 				idx := len(allCandidates) - 1
 				for i, c := range allCandidates {
-					if int64(c.MemoryMB)*1024*1024 <= deltaMemoryBytes { //nolint:gosec // bounded by flavor specs
+					if int64(c.RemainingMemoryMB())*1024*1024 <= deltaMemoryBytes { //nolint:gosec // bounded by flavor specs
 						idx = i
 						break
 					}
@@ -269,13 +270,13 @@ func (m *ReservationManager) ApplyCommitmentState(
 				candidate := allCandidates[idx]
 				allCandidates = append(allCandidates[:idx], allCandidates[idx+1:]...)
 
-				candidateMemBytes := int64(candidate.MemoryMB) * 1024 * 1024 //nolint:gosec // bounded by flavor specs
+				candidateMemBytes := int64(candidate.RemainingMemoryMB()) * 1024 * 1024 //nolint:gosec // bounded by flavor specs
 				slotMemoryBytes := candidateMemBytes
 				if slotMemoryBytes > deltaMemoryBytes {
 					slotMemoryBytes = deltaMemoryBytes
 				}
 				slotMemoryMB := uint64(slotMemoryBytes) / (1024 * 1024)
-				reservation, err := m.newPaygReservation(desiredState, nextSlotIndex, candidate, slotMemoryMB, flavorGroup, creator)
+				reservation, err := newPaygReservation(desiredState, nextSlotIndex, candidate, slotMemoryMB, candidate.RemainingCPUCores(), flavorGroup, creator, m.cfg.OwnerObject, m.Scheme())
 				if err != nil {
 					return result, fmt.Errorf("failed to set owner reference on PAYG reservation slot %d: %w", nextSlotIndex, err)
 				}
@@ -487,7 +488,13 @@ func (m *ReservationManager) newReservation(
 	}
 	name := fmt.Sprintf("%s%d", namePrefix, slotIndex)
 
-	cpus := int64(flavorInGroup.VCPUs) //nolint:gosec // VCPUs from flavor specs, realistically bounded
+	// Scale CPU proportionally when the slot covers less than the full flavor memory.
+	// This happens when deltaMemoryBytes is smaller than the smallest available flavor.
+	flavorMemBytes := int64(flavorInGroup.MemoryMB) * 1024 * 1024 //nolint:gosec
+	cpus := int64(flavorInGroup.VCPUs)                            //nolint:gosec // VCPUs from flavor specs, realistically bounded
+	if flavorMemBytes > 0 && memoryBytes < flavorMemBytes {
+		cpus = int64(flavorInGroup.VCPUs) * memoryBytes / flavorMemBytes //nolint:gosec
+	}
 
 	spec := v1alpha1.ReservationSpec{
 		Type:             v1alpha1.ReservationTypeCommittedResource,
@@ -547,14 +554,18 @@ func (m *ReservationManager) newReservation(
 // newPaygReservation creates a Reservation pre-populated with a PAYG VM.
 // The slot uses the candidate's exact flavor name and the given slotMemoryMB (which may be
 // less than candidate.MemoryMB when the remaining CR delta is smaller than the VM's memory).
-// VCPUs are taken from the flavor group to keep the slot spec consistent.
-func (m *ReservationManager) newPaygReservation(
+// CPU is sized proportionally to the memory fraction, capped at availableCPU (the VM's
+// remaining CPU cores after prior allocations).
+func newPaygReservation(
 	state *CommitmentState,
 	slotIndex int,
 	candidate PAYGCandidate,
 	slotMemoryMB uint64,
+	availableCPU int64,
 	flavorGroup compute.FlavorGroupFeature,
 	creator string,
+	ownerObject client.Object,
+	scheme *runtime.Scheme,
 ) (*v1alpha1.Reservation, error) {
 
 	namePrefix := state.NamePrefix
@@ -563,12 +574,22 @@ func (m *ReservationManager) newPaygReservation(
 	}
 	name := fmt.Sprintf("%s%d", namePrefix, slotIndex)
 
-	var cpus int64
+	// Find the minimum VCPUs among all flavors in the group with the same memory as this candidate.
+	// Using the floor CPU count for the memory tier ensures the slot spec stays valid when a
+	// replacement VM arrives with a lower CPU:memory ratio than the original.
+	minCPUsForMemory := candidate.CPUCores
 	for _, f := range flavorGroup.Flavors {
-		if f.Name == candidate.FlavorName {
-			cpus = int64(f.VCPUs) //nolint:gosec // VCPUs from flavor specs, realistically bounded
-			break
+		if int64(f.MemoryMB) == int64(candidate.MemoryMB) && int64(f.VCPUs) < minCPUsForMemory { //nolint:gosec
+			minCPUsForMemory = int64(f.VCPUs) //nolint:gosec
 		}
+	}
+	// Scale CPU proportionally to the memory fraction, then cap at what the VM actually has left.
+	var cpus int64
+	if candidate.MemoryMB > 0 {
+		cpus = minCPUsForMemory * int64(slotMemoryMB) / int64(candidate.MemoryMB) //nolint:gosec
+	}
+	if availableCPU < cpus {
+		cpus = availableCPU
 	}
 
 	memoryBytes := int64(slotMemoryMB) * 1024 * 1024 //nolint:gosec // bounded by CR amount
@@ -613,8 +634,8 @@ func (m *ReservationManager) newPaygReservation(
 		},
 		Spec: spec,
 	}
-	if m.cfg.OwnerObject != nil {
-		if err := controllerutil.SetControllerReference(m.cfg.OwnerObject, reservation, m.Scheme()); err != nil {
+	if ownerObject != nil {
+		if err := controllerutil.SetControllerReference(ownerObject, reservation, scheme); err != nil {
 			return nil, err
 		}
 	}
