@@ -276,7 +276,7 @@ func (m *ReservationManager) ApplyCommitmentState(
 					slotMemoryBytes = deltaMemoryBytes
 				}
 				slotMemoryMB := uint64(slotMemoryBytes) / (1024 * 1024)
-				reservation, err := newPaygReservation(desiredState, nextSlotIndex, candidate, slotMemoryMB, flavorGroup, creator, m.cfg.OwnerObject, m.Scheme())
+				reservation, err := newPaygReservation(desiredState, nextSlotIndex, candidate, slotMemoryMB, candidate.RemainingCPUCores(), flavorGroup, creator, m.cfg.OwnerObject, m.Scheme())
 				if err != nil {
 					return result, fmt.Errorf("failed to set owner reference on PAYG reservation slot %d: %w", nextSlotIndex, err)
 				}
@@ -554,12 +554,14 @@ func (m *ReservationManager) newReservation(
 // newPaygReservation creates a Reservation pre-populated with a PAYG VM.
 // The slot uses the candidate's exact flavor name and the given slotMemoryMB (which may be
 // less than candidate.MemoryMB when the remaining CR delta is smaller than the VM's memory).
-// VCPUs are taken from the flavor group to keep the slot spec consistent.
+// CPU is sized proportionally to the memory fraction, capped at availableCPU (the VM's
+// remaining CPU cores after prior allocations).
 func newPaygReservation(
 	state *CommitmentState,
 	slotIndex int,
 	candidate PAYGCandidate,
 	slotMemoryMB uint64,
+	availableCPU int64,
 	flavorGroup compute.FlavorGroupFeature,
 	creator string,
 	ownerObject client.Object,
@@ -581,10 +583,13 @@ func newPaygReservation(
 			minCPUsForMemory = int64(f.VCPUs) //nolint:gosec
 		}
 	}
-	// Scale CPU proportionally to the memory fraction the slot covers.
+	// Scale CPU proportionally to the memory fraction, then cap at what the VM actually has left.
 	var cpus int64
 	if candidate.MemoryMB > 0 {
 		cpus = minCPUsForMemory * int64(slotMemoryMB) / int64(candidate.MemoryMB) //nolint:gosec
+	}
+	if availableCPU < cpus {
+		cpus = availableCPU
 	}
 
 	memoryBytes := int64(slotMemoryMB) * 1024 * 1024 //nolint:gosec // bounded by CR amount

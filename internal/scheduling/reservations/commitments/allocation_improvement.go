@@ -307,13 +307,11 @@ func (p *slotImprovementPass) runPhase3GlobalRemapping(ctx context.Context) erro
 
 	// Collect stranded slots: empty slots phase 2 could not annotate (no local candidate).
 	var strandedSlots []v1alpha1.Reservation
-	var strandedPoolMB uint64
 	for _, slot := range p.emptySlots {
 		if _, annotated := p.updatedSlotsAllocationResources[slot.Name]; annotated {
 			continue
 		}
 		strandedSlots = append(strandedSlots, slot)
-		strandedPoolMB += slotSpecMB(slot)
 	}
 	if len(strandedSlots) == 0 {
 		return nil
@@ -349,38 +347,19 @@ func (p *slotImprovementPass) runPhase3GlobalRemapping(ctx context.Context) erro
 	allSlots := append([]v1alpha1.Reservation(nil), p.allSlots...)
 
 	for _, slot := range strandedSlots {
-		if len(allCandidates) == 0 || strandedPoolMB == 0 {
+		if len(allCandidates) == 0 {
 			break
 		}
 
 		slotMB := slotSpecMB(slot)
 
-		var requiredCPU int64
-		if cpuQ, ok := slot.Spec.Resources[hv1.ResourceCPU]; ok {
-			requiredCPU = cpuQ.Value()
-		}
-
-		// Smallest candidate >= slotMB that also satisfies the CPU gate; fall back to largest.
-		chosenIdx := -1
-		for i := len(allCandidates) - 1; i >= 0; i-- {
-			if requiredCPU == 0 || allCandidates[i].RemainingCPUCores() >= requiredCPU {
-				chosenIdx = i // track largest eligible as fallback
-				break
-			}
-		}
+		// Smallest candidate >= slotMB; fall back to largest.
+		chosenIdx := len(allCandidates) - 1
 		for i, c := range allCandidates {
-			if requiredCPU > 0 && c.RemainingCPUCores() < requiredCPU {
-				continue
-			}
 			if c.RemainingMemoryMB() >= slotMB {
 				chosenIdx = i
 				break
 			}
-		}
-		if chosenIdx < 0 {
-			p.logger.V(1).Info("phase 3: no eligible candidate for stranded slot (CPU gate)",
-				"slot", slot.Name, "slotMB", slotMB, "requiredCPU", requiredCPU)
-			continue
 		}
 		chosen := allCandidates[chosenIdx]
 
@@ -396,7 +375,7 @@ func (p *slotImprovementPass) runPhase3GlobalRemapping(ctx context.Context) erro
 		}
 
 		slotIndex := GetNextSlotIndex(allSlots)
-		newSlot, err := newPaygReservation(state, slotIndex, chosen, committedMB, p.flavorGroup, "improvement-pass", p.cr, p.scheme)
+		newSlot, err := newPaygReservation(state, slotIndex, chosen, committedMB, chosen.RemainingCPUCores(), p.flavorGroup, "improvement-pass", p.cr, p.scheme)
 		if err != nil {
 			p.logger.Error(err, "phase 3: failed to build replacement slot", "slot", slot.Name)
 			continue
@@ -409,11 +388,12 @@ func (p *slotImprovementPass) runPhase3GlobalRemapping(ctx context.Context) erro
 		// Track new slot so GetNextSlotIndex won't reuse its index.
 		allSlots = append(allSlots, *newSlot)
 		p.updatedSlotsAllocationResources[newSlot.Name] = mbToQuantity(committedMB)
-		p.recordCandidateCommitment(chosen.HVName, chosen.VMID, committedMB, requiredCPU)
+		cpuQty := newSlot.Spec.Resources[hv1.ResourceCPU]
+		committedCPU := cpuQty.Value()
+		p.recordCandidateCommitment(chosen.HVName, chosen.VMID, committedMB, committedCPU)
 
 		// Remove chosen from flat list; remaining can only shrink so the list stays sorted.
 		allCandidates = append(allCandidates[:chosenIdx], allCandidates[chosenIdx+1:]...)
-		strandedPoolMB -= slotMB
 
 		p.logger.V(1).Info("phase 3: remapped stranded slot",
 			"deleted", slot.Name, "created", newSlot.Name,

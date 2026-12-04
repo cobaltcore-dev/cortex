@@ -275,7 +275,7 @@ func TestFilterPaygCandidates(t *testing.T) {
 		{
 			// large flavor: 32GiB / 16 vCPUs; all 16 cores allocated but only half memory →
 			// RemainingCPUCores = 0 but the VM is still returned (memory not exhausted).
-			// selectLocalCandidate's CPU gate filters it at selection time.
+			// newPaygReservation will cap the slot CPU at RemainingCPUCores (0) if selected.
 			name: "RemainingCPUCores=0 when all cores allocated; VM still returned because memory remains",
 			hv:   hvWithInstances("host-1", "az-1", activeInstance("vm-a")),
 			vms:  []reservations.VM{vmOnHV("vm-a", "host-1", "large", 32768)},
