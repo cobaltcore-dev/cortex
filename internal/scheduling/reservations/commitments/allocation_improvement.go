@@ -211,18 +211,12 @@ func (p *slotImprovementPass) runPhase1FillPartially(ctx context.Context) error 
 			continue
 		}
 
-		var requiredCPU int64
-		if cpuQ, ok := slot.Spec.Resources[hv1.ResourceCPU]; ok {
-			requiredCPU = cpuQ.Value()
-		}
-
-		chosen, committedMB := selectLocalCandidate(hvCandidates, gapMB, true, requiredCPU)
+		chosen, committedMB := selectLocalCandidate(hvCandidates, gapMB, true)
 		if chosen == nil {
 			continue
 		}
 
-		// Skip if annotation already holds this candidate — the patch would be a no-op and
-		// reconcileAllocations would not be re-triggered, so counting it as progress is wrong.
+		// Skip if annotation already holds this candidate — the patch would be a no-op
 		if slot.Annotations[v1alpha1.AnnotationCandidateAllocation] == chosen.VMID {
 			p.logger.V(1).Info("phase 1: annotation already holds candidate, skipping",
 				"slot", slot.Name, "vm", chosen.VMID)
@@ -242,7 +236,7 @@ func (p *slotImprovementPass) runPhase1FillPartially(ctx context.Context) error 
 		}
 
 		// Patch succeeded: mark VM as partially committed so later iterations see reduced remaining.
-		p.recordCandidateCommitment(chosen.HVName, chosen.VMID, committedMB, requiredCPU)
+		p.recordCandidateCommitment(chosen.HVName, chosen.VMID, committedMB, 0)
 		p.updatedSlotsAllocationResources[slot.Name] = mbToQuantity(committedMB)
 
 		p.logger.V(1).Info("phase 1: annotated partial slot",
@@ -267,18 +261,12 @@ func (p *slotImprovementPass) runPhase2FillSameHost(ctx context.Context) error {
 
 		specMB := slotSpecMB(slot)
 
-		var requiredCPU int64
-		if cpuQ, ok := slot.Spec.Resources[hv1.ResourceCPU]; ok {
-			requiredCPU = cpuQ.Value()
-		}
-
-		chosen, committedMB := selectLocalCandidate(hvCandidates, specMB, false, requiredCPU)
+		chosen, committedMB := selectLocalCandidate(hvCandidates, specMB, false)
 		if chosen == nil {
 			continue
 		}
 
-		// Skip if annotation already holds this candidate — the patch would be a no-op and
-		// reconcileAllocations would not be re-triggered, so counting it as progress is wrong.
+		// Skip if annotation already holds this candidate — the patch would be a no-op
 		if slot.Annotations[v1alpha1.AnnotationCandidateAllocation] == chosen.VMID {
 			p.logger.V(1).Info("phase 2: annotation already holds candidate, skipping",
 				"slot", slot.Name, "vm", chosen.VMID)
@@ -298,7 +286,7 @@ func (p *slotImprovementPass) runPhase2FillSameHost(ctx context.Context) error {
 		}
 
 		// Patch succeeded: mark VM as committed so later iterations see reduced remaining.
-		p.recordCandidateCommitment(chosen.HVName, chosen.VMID, committedMB, requiredCPU)
+		p.recordCandidateCommitment(chosen.HVName, chosen.VMID, committedMB, 0)
 		p.updatedSlotsAllocationResources[slot.Name] = mbToQuantity(committedMB)
 
 		p.logger.V(1).Info("phase 2: annotated empty slot",
@@ -456,15 +444,11 @@ func (p *slotImprovementPass) recordCandidateCommitment(hvName, vmID string, com
 // selectLocalCandidate picks the best candidate from hvCandidates for the given targetMB.
 // ascending=true: smallest candidate >= targetMB; fallback largest.
 // ascending=false: largest candidate <= targetMB; fallback smallest.
-// requiredCPU: if > 0, only candidates with RemainingCPUCores() >= requiredCPU are eligible.
-// Returns nil if hvCandidates is empty, all candidates have zero remaining, or none satisfy the CPU gate.
-func selectLocalCandidate(hvCandidates map[string]PAYGCandidate, targetMB uint64, ascending bool, requiredCPU int64) (candidate *PAYGCandidate, committedMB uint64) {
+// Returns nil if hvCandidates is empty or all candidates have zero remaining memory.
+func selectLocalCandidate(hvCandidates map[string]PAYGCandidate, targetMB uint64, ascending bool) (candidate *PAYGCandidate, committedMB uint64) {
 	var candidates []PAYGCandidate
 	for _, c := range hvCandidates {
 		if c.RemainingMemoryMB() == 0 {
-			continue
-		}
-		if requiredCPU > 0 && c.RemainingCPUCores() < requiredCPU {
 			continue
 		}
 		candidates = append(candidates, c)
