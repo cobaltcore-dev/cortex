@@ -1470,3 +1470,129 @@ func TestReconcile_MinIntervalEarlyReturn(t *testing.T) {
 		t.Errorf("expected 1 CRD (only first reconcile ran), got %d", len(list.Items))
 	}
 }
+
+func TestSmallestSchedulableFlavor(t *testing.T) {
+	// Same size as "a"; larger name, so it ranks as the smallest under the extractor ordering.
+	aTest := compute.FlavorInGroup{Name: "a_test", MemoryMB: 2048, VCPUs: 2}
+	a := compute.FlavorInGroup{Name: "a", MemoryMB: 2048, VCPUs: 2}
+	big := compute.FlavorInGroup{Name: "big", MemoryMB: 8192, VCPUs: 8}
+	flavors := []compute.FlavorInGroup{big, a, aTest}
+
+	t.Run("all schedulable picks smallest (matches extractor: largest name on size tie)", func(t *testing.T) {
+		got, ok := smallestSchedulableFlavor(flavors, map[string]int64{"a_test": 3, "a": 3, "big": 1})
+		if !ok || got.Name != "a_test" {
+			t.Fatalf("got (%q, %v), want (a_test, true)", got.Name, ok)
+		}
+	})
+	t.Run("skips the unschedulable smallest and picks the next", func(t *testing.T) {
+		got, ok := smallestSchedulableFlavor(flavors, map[string]int64{"a_test": 0, "a": 3, "big": 1})
+		if !ok || got.Name != "a" {
+			t.Fatalf("got (%q, %v), want (a, true)", got.Name, ok)
+		}
+	})
+	t.Run("no schedulable flavor", func(t *testing.T) {
+		if _, ok := smallestSchedulableFlavor(flavors, map[string]int64{"a_test": 0, "a": 0, "big": 0}); ok {
+			t.Fatal("expected ok=false when no flavor is schedulable")
+		}
+	})
+}
+
+// TestReconcileAZ_FallsBackWhenSmallestFlavorUnschedulable reproduces the production incident where a
+// stray test flavor (same size as the real smallest flavor but requiring a trait no host advertises)
+// was picked as the group's smallest flavor. Its probe returns zero candidate hosts, which previously
+// dropped the whole group from the capacity split and reported empty free capacity despite real
+// availability. The fallback must use the smallest schedulable flavor instead.
+func TestReconcileAZ_FallsBackWhenSmallestFlavorUnschedulable(t *testing.T) {
+	const (
+		groupName = "gp-v2"
+		az        = "qa-de-1a"
+		memMB     = 2048
+		memBytes  = int64(memMB) * 1024 * 1024
+	)
+
+	scheme := newTestScheme(t)
+	hv := newHypervisor("host-1", az, memBytes)
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(hv).
+		WithStatusSubresource(&v1alpha1.FlavorGroupCapacity{}).
+		Build()
+
+	good := compute.FlavorInGroup{Name: groupName + "-small", MemoryMB: memMB, VCPUs: 2}
+	// Designated smallest, but unschedulable: its probe yields no hosts.
+	bad := compute.FlavorInGroup{Name: groupName + "-small-test", MemoryMB: memMB, VCPUs: 2,
+		ExtraSpecs: map[string]string{"trait:CUSTOM_TEST_ONLY": "required"}}
+
+	scheduler := sched.NewPlacement(unschedulableAwareProvider{
+		hosts:             []string{"host-1"},
+		unschedulableUUID: "capacity-" + bad.Name,
+	}, fakeGatherer{})
+
+	ctrl := newController(t, fakeClient, Config{
+		TotalPipeline:     "kvm-general-purpose-load-balancing",
+		PlaceablePipeline: "kvm-general-purpose",
+	}, scheduler)
+
+	groupData := compute.FlavorGroupFeature{
+		Name:           groupName,
+		SmallestFlavor: bad,
+		Flavors:        []compute.FlavorInGroup{good, bad},
+	}
+	hvByName := map[string]hv1.Hypervisor{"host-1": *hv}
+
+	ctrl.reconcileAZ(context.Background(), az,
+		map[string]compute.FlavorGroupFeature{groupName: groupData},
+		hvByName, map[string]map[string]int64{}, nil, nil, map[vmUsageKey]vmUsage{})
+
+	var crd v1alpha1.FlavorGroupCapacity
+	if err := fakeClient.Get(context.Background(), types.NamespacedName{Name: crdNameFor(groupName, az)}, &crd); err != nil {
+		t.Fatalf("failed to get CRD: %v", err)
+	}
+	if crd.Status.SmallestFlavorName != good.Name {
+		t.Errorf("SmallestFlavorName = %q, want %q (fallback to schedulable flavor)", crd.Status.SmallestFlavorName, good.Name)
+	}
+	if crd.Status.ExclusivelyFreeSlots == 0 {
+		t.Error("ExclusivelyFreeSlots = 0, want >0: the unschedulable flavor must not zero out the group")
+	}
+	if excl := crd.Status.ExclusivelyFreeCapacity[string(v1alpha1.CommittedResourceTypeMemory)]; excl.IsZero() {
+		t.Error("ExclusivelyFreeCapacity[memory] is zero, want non-zero")
+	}
+	// The unschedulable flavor is still reported (with zero hosts) so the
+	// cortex_committed_resource_capacity_hosts_empty_datacenter metric can alert on it.
+	var badStatus *v1alpha1.FlavorCapacityStatus
+	for i := range crd.Status.Flavors {
+		if crd.Status.Flavors[i].FlavorName == bad.Name {
+			badStatus = &crd.Status.Flavors[i]
+		}
+	}
+	if badStatus == nil {
+		t.Fatalf("unschedulable flavor %q missing from Status.Flavors", bad.Name)
+	}
+	if badStatus.TotalCapacityHosts != 0 {
+		t.Errorf("unschedulable flavor TotalCapacityHosts = %d, want 0", badStatus.TotalCapacityHosts)
+	}
+}
+
+// unschedulableAwarePipeline returns no hosts for the probe of one specific flavor (identified by the
+// InstanceUUID the capacity controller sets, "capacity-<flavorName>"), and the full host list for
+// every other flavor — modelling a flavor whose required traits match no host.
+type unschedulableAwarePipeline struct {
+	hosts             []string
+	unschedulableUUID string
+}
+
+func (p unschedulableAwarePipeline) Run(req sched.PlacementRequest) (sched.PlacementResult, error) {
+	if req.InstanceUUID == p.unschedulableUUID {
+		return sched.PlacementResult{OrderedHosts: nil}, nil
+	}
+	return sched.PlacementResult{OrderedHosts: p.hosts}, nil
+}
+
+type unschedulableAwareProvider struct {
+	hosts             []string
+	unschedulableUUID string
+}
+
+func (f unschedulableAwareProvider) GetPipeline(string) (lib.FilterWeigherPipeline[sched.PlacementRequest], bool) {
+	return unschedulableAwarePipeline(f), true
+}

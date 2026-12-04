@@ -200,12 +200,48 @@ type probeGroupResult struct {
 	groupData knowledge.FlavorGroupFeature
 	flavors   []v1alpha1.FlavorCapacityStatus
 	// allFresh is false if any scheduler probe failed; the group's CRD is left unchanged.
-	allFresh           bool
+	allFresh bool
+	// effectiveSmallest is the flavor used as the group's slot unit and split basis. It is the
+	// group's designated SmallestFlavor unless that flavor is structurally unschedulable (fits on
+	// zero hosts even in an empty datacenter, e.g. a stray test flavor requiring a trait no host
+	// advertises), in which case it falls back to the smallest schedulable flavor so one broken
+	// flavor cannot zero out the whole group's reported capacity.
+	effectiveSmallest  knowledge.FlavorInGroup
 	smallestCandidates []string
 	// smallestTotalCandidates are the smallest flavor's empty-datacenter candidates: every host
 	// eligible for the group in this AZ, including fully occupied ones. Used for InstalledRawCapacity.
 	smallestTotalCandidates []string
 	committedCapacity       int64
+}
+
+// smallestSchedulableFlavor returns the smallest flavor in the group that is schedulable
+// (totalHostsByFlavor[name] > 0), using the same ordering as the flavor_groups extractor:
+// smallest memory, then most vCPUs, then largest name. Returns false if no flavor is schedulable.
+func smallestSchedulableFlavor(flavors []knowledge.FlavorInGroup, totalHostsByFlavor map[string]int64) (knowledge.FlavorInGroup, bool) {
+	var best knowledge.FlavorInGroup
+	found := false
+	for _, f := range flavors {
+		if totalHostsByFlavor[f.Name] <= 0 {
+			continue
+		}
+		if !found || smallerFlavor(f, best) {
+			best = f
+			found = true
+		}
+	}
+	return best, found
+}
+
+// smallerFlavor reports whether a ranks as "smaller" than b under the extractor's ordering:
+// smaller memory first; on a tie, more vCPUs; on a further tie, larger name.
+func smallerFlavor(a, b knowledge.FlavorInGroup) bool {
+	if a.MemoryMB != b.MemoryMB {
+		return a.MemoryMB < b.MemoryMB
+	}
+	if a.VCPUs != b.VCPUs {
+		return a.VCPUs > b.VCPUs
+	}
+	return a.Name > b.Name
 }
 
 // flavorSlots returns the number of VM slots a resource map can fit for the given flavor.
@@ -409,8 +445,12 @@ func (c *Reconciler) probeGroup(
 
 	allFresh := true
 	newFlavors := make([]v1alpha1.FlavorCapacityStatus, 0, len(flavors))
-	var smallestCandidates []string
-	var smallestTotalCandidates []string
+	// Candidate host lists and empty-datacenter host counts, per flavor. We capture these for
+	// every flavor (not just the designated smallest) so we can fall back to another flavor's
+	// candidates if the designated smallest turns out to be unschedulable.
+	placeableCandidatesByFlavor := make(map[string][]string, len(flavors))
+	totalCandidatesByFlavor := make(map[string][]string, len(flavors))
+	totalHostsByFlavor := make(map[string]int64, len(flavors))
 
 	for _, flavor := range flavors {
 		cur := existingByName[flavor.Name]
@@ -424,27 +464,55 @@ func (c *Reconciler) probeGroup(
 		} else {
 			cur.TotalCapacityVMSlots = totalVMSlots
 			cur.TotalCapacityHosts = totalHosts
+			totalHostsByFlavor[flavor.Name] = totalHosts
+			totalCandidatesByFlavor[flavor.Name] = totalCandidates
+			// A flavor that fits on zero hosts even in an empty datacenter is structurally
+			// unschedulable (e.g. it requires a trait no host advertises). It must never drive
+			// the group's capacity; warn so monitoring can flag it (see also the per-flavor
+			// cortex_committed_resource_capacity_hosts_empty_datacenter metric).
+			if totalHosts == 0 {
+				logger.Info("flavor is unschedulable: fits on zero hosts even in an empty datacenter",
+					"flavorGroup", groupName, "az", az, "flavor", flavor.Name,
+					"extraSpecs", flavor.ExtraSpecs)
+			}
 		}
 		if placeableErr != nil {
 			allFresh = false
 		} else {
 			cur.PlaceableVMs = placeableVMs
 			cur.PlaceableHosts = placeableHosts
-		}
-		// Capture the smallest flavor's candidates: placeable (split inputs) and total (all
-		// eligible hosts incl. occupied ones, for InstalledRawCapacity).
-		if flavor.Name == groupData.SmallestFlavor.Name {
-			if placeableErr == nil {
-				smallestCandidates = candidates
-			}
-			if totalErr == nil {
-				smallestTotalCandidates = totalCandidates
-			}
+			placeableCandidatesByFlavor[flavor.Name] = candidates
 		}
 		newFlavors = append(newFlavors, cur)
 	}
 
-	committedCapacity, committedErr := c.sumCommittedCapacity(ctx, groupName, az, smallestFlavorBytes)
+	// Pick the flavor used as the group's slot unit and split basis. Normally this is the
+	// designated smallest flavor, but if that one is unschedulable we fall back to the smallest
+	// schedulable flavor so a single broken flavor cannot zero out the whole group. If no flavor
+	// is schedulable (e.g. a group whose only flavor is too large for any host), we keep the
+	// designated smallest and the group legitimately reports no free capacity.
+	effectiveSmallest := groupData.SmallestFlavor
+	if totalHostsByFlavor[effectiveSmallest.Name] == 0 {
+		if alt, ok := smallestSchedulableFlavor(groupData.Flavors, totalHostsByFlavor); ok {
+			logger.Info("designated smallest flavor is unschedulable; falling back to smallest schedulable flavor as the group's slot unit",
+				"flavorGroup", groupName, "az", az,
+				"designatedSmallest", groupData.SmallestFlavor.Name,
+				"effectiveSmallest", alt.Name)
+			effectiveSmallest = alt
+		} else {
+			logger.Info("no schedulable flavor in group; reporting no free capacity",
+				"flavorGroup", groupName, "az", az,
+				"designatedSmallest", groupData.SmallestFlavor.Name)
+		}
+	}
+	smallestCandidates := placeableCandidatesByFlavor[effectiveSmallest.Name]
+	smallestTotalCandidates := totalCandidatesByFlavor[effectiveSmallest.Name]
+
+	effectiveSmallestBytes := int64(effectiveSmallest.MemoryMB) * 1024 * 1024 //nolint:gosec
+	if effectiveSmallestBytes <= 0 {
+		effectiveSmallestBytes = smallestFlavorBytes
+	}
+	committedCapacity, committedErr := c.sumCommittedCapacity(ctx, groupName, az, effectiveSmallestBytes)
 	if committedErr != nil {
 		logger.Error(committedErr, "failed to sum committed capacity", "flavorGroup", groupName, "az", az)
 		committedCapacity = 0
@@ -455,6 +523,7 @@ func (c *Reconciler) probeGroup(
 		groupData:               groupData,
 		flavors:                 newFlavors,
 		allFresh:                allFresh,
+		effectiveSmallest:       effectiveSmallest,
 		smallestCandidates:      smallestCandidates,
 		smallestTotalCandidates: smallestTotalCandidates,
 		committedCapacity:       committedCapacity,
@@ -478,8 +547,8 @@ func buildSplitInputs(
 		if !r.allFresh || r.smallestCandidates == nil {
 			continue
 		}
-		flavorMemBytes := int64(r.groupData.SmallestFlavor.MemoryMB) * 1024 * 1024 //nolint:gosec
-		flavorVCPUs := int64(r.groupData.SmallestFlavor.VCPUs)                     //nolint:gosec
+		flavorMemBytes := int64(r.effectiveSmallest.MemoryMB) * 1024 * 1024 //nolint:gosec
+		flavorVCPUs := int64(r.effectiveSmallest.VCPUs)                     //nolint:gosec
 
 		candidateHosts := make([]string, 0, len(r.smallestCandidates))
 		for _, h := range r.smallestCandidates {
@@ -604,7 +673,7 @@ func (c *Reconciler) reconcileAZ(
 			}
 			continue
 		}
-		if err := c.writeCRD(ctx, r.groupName, r.groupData, az,
+		if err := c.writeCRD(ctx, r.groupName, r.groupData, r.effectiveSmallest, az,
 			r.flavors, r.committedCapacity,
 			usageByKey[vmUsageKey{r.groupName, az}],
 			freeResources[r.groupName],
@@ -667,6 +736,7 @@ func (c *Reconciler) writeCRD(
 	ctx context.Context,
 	groupName string,
 	groupData knowledge.FlavorGroupFeature,
+	effectiveSmallest knowledge.FlavorInGroup,
 	az string,
 	newFlavors []v1alpha1.FlavorCapacityStatus,
 	committedCapacity int64,
@@ -706,8 +776,8 @@ func (c *Reconciler) writeCRD(
 	patch := client.MergeFrom(existing.DeepCopy())
 	existing.Status.Flavors = newFlavors
 	existing.Status.CommittedCapacity = committedCapacity
-	existing.Status.CommittedCapacityBytes = committedCapacity * int64(groupData.SmallestFlavor.MemoryMB) * 1024 * 1024 //nolint:gosec
-	existing.Status.SmallestFlavorName = groupData.SmallestFlavor.Name
+	existing.Status.CommittedCapacityBytes = committedCapacity * int64(effectiveSmallest.MemoryMB) * 1024 * 1024 //nolint:gosec
+	existing.Status.SmallestFlavorName = effectiveSmallest.Name
 	existing.Status.TotalCapacity = map[string]resource.Quantity{
 		string(v1alpha1.CommittedResourceTypeMemory): *resource.NewQuantity(maxMemBytes, resource.BinarySI),
 		string(v1alpha1.CommittedResourceTypeCores):  *resource.NewQuantity(maxCPUCores, resource.DecimalSI),
@@ -724,8 +794,8 @@ func (c *Reconciler) writeCRD(
 	existing.Status.ExclusivelyCommittedReservedCapacity = resMapToQuantity(committedRes)
 	existing.Status.ExclusivelyFailoverReservedCapacity = resMapToQuantity(failoverRes)
 	var exclusivelyFreeSlots int64
-	if flavorMemBytes := int64(groupData.SmallestFlavor.MemoryMB) * 1024 * 1024; flavorMemBytes > 0 { //nolint:gosec
-		flavorVCPUs := int64(groupData.SmallestFlavor.VCPUs) //nolint:gosec
+	if flavorMemBytes := int64(effectiveSmallest.MemoryMB) * 1024 * 1024; flavorMemBytes > 0 { //nolint:gosec
+		flavorVCPUs := int64(effectiveSmallest.VCPUs) //nolint:gosec
 		exclusivelyFreeSlots = flavorSlots(exclusiveRes, flavorMemBytes, flavorVCPUs)
 		existing.Status.ExclusivelyFreeSlots = exclusivelyFreeSlots
 		existing.Status.ExclusivelyCommittedReservedSlots = flavorSlots(committedRes, flavorMemBytes, flavorVCPUs)
