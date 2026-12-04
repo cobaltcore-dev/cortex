@@ -1502,6 +1502,30 @@ func TestNewPaygReservation_CPUScaling(t *testing.T) {
 			wantCPU:      30, // min(120, 60)=60; 60 * 983040/1966080 = 30
 			wantMemoryMB: 983040,
 		},
+		{
+			// VM has 8 CPU total but 6 already allocated → RemainingCPUCores=2.
+			// Proportional for a full slot would be 8; availableCPU cap wins: 2.
+			name: "availableCPU cap: remaining CPU less than proportional → slot CPU capped at remaining",
+			candidate: PAYGCandidate{
+				VMID:       "vm-1",
+				HVName:     "host-1",
+				MemoryMB:   8192,
+				CPUCores:   8,
+				FlavorName: "small",
+				AllocatedResources: map[hv1.ResourceName]resource.Quantity{
+					hv1.ResourceCPU: *resource.NewQuantity(6, resource.DecimalSI),
+				},
+			},
+			slotMemoryMB: 8192, // full slot → proportional would be 8
+			flavorGroup: compute.FlavorGroupFeature{
+				Name: "test-group",
+				Flavors: []compute.FlavorInGroup{
+					{Name: "small", VCPUs: 8, MemoryMB: 8192},
+				},
+			},
+			wantCPU:      2, // RemainingCPUCores=2 < proportional=8 → capped at 2
+			wantMemoryMB: 8192,
+		},
 	}
 
 	for _, tt := range tests {
