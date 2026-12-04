@@ -28,6 +28,7 @@ it understands.
 4. [Failover host reservations](04-failover-host-reservations.md) — whole-host evacuation targets grouped into discovered failover partitions.
 5. [Concurrency and in-flight reservations](05-concurrency-and-in-flight-reservations.md) — how parallel requests avoid double-spending capacity.
 6. [The Placement API shim](06-placement-api-shim.md) — passthrough today, KVM-backed inventory planned.
+7. [Flavor-group capacity reporting to Limes](07-capacity-reporting.md) — the disjoint `total − failover` split that keeps overlapping groups from double-counting.
 
 ## Next
 
