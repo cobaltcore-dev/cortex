@@ -117,6 +117,18 @@ type BillingStatus struct {
 	ObservedGeneration *int64 `json:"observedGeneration,omitempty"`
 }
 
+// SchedulingStatus holds the computed slot placement state from scheduling perspective.
+type SchedulingStatus struct {
+	// ReadySlots is the number of Reservation slots currently placed and ready.
+	ReadySlots int32 `json:"readySlots"`
+	// TotalSlots is the total number of Reservation slots for this commitment.
+	TotalSlots int32 `json:"totalSlots"`
+	// UsedResources is the total resource allocation confirmed across all Reservation slots.
+	UsedResources map[string]resource.Quantity `json:"usedResources,omitempty"`
+	// LastReconcileAt is when this status was last written.
+	LastReconcileAt *metav1.Time `json:"lastReconcileAt,omitempty"`
+}
+
 // CommittedResourceStatus defines the observed state of CommittedResource.
 type CommittedResourceStatus struct {
 	// AcceptedSpec is a snapshot of Spec from the last successful reconcile.
@@ -129,6 +141,11 @@ type CommittedResourceStatus struct {
 	// +kubebuilder:validation:Optional
 	AcceptedAt *metav1.Time `json:"acceptedAt,omitempty"`
 
+	// LastAllocationImprovementAt is when the allocation improvement pass last ran for this resource.
+	// Written by the CR controller; used to gate the AllocationImprovementInterval cooldown.
+	// +kubebuilder:validation:Optional
+	LastAllocationImprovementAt *metav1.Time `json:"lastAllocationImprovementAt,omitempty"`
+
 	// LastReconcileAt is when the controller last ran its reconcile loop for this resource.
 	// +kubebuilder:validation:Optional
 	LastReconcileAt *metav1.Time `json:"lastReconcileAt,omitempty"`
@@ -137,6 +154,10 @@ type CommittedResourceStatus struct {
 	// Written by the UsageReconciler. Use this instead of the deprecated flat billing fields.
 	// +kubebuilder:validation:Optional
 	Billing *BillingStatus `json:"billing,omitempty"`
+
+	// Scheduling holds the computed slot placement state for this commitment.
+	// +kubebuilder:validation:Optional
+	Scheduling *SchedulingStatus `json:"scheduling,omitempty"`
 
 	// Deprecated: use Status.Billing.AssignedInstances
 	// AssignedInstances holds the UUIDs of VM instances deterministically assigned to this committed resource.
@@ -194,12 +215,13 @@ const (
 // +kubebuilder:printcolumn:name="ResourceType",type="string",JSONPath=".spec.resourceType"
 // +kubebuilder:printcolumn:name="AZ",type="string",JSONPath=".spec.availabilityZone"
 // +kubebuilder:printcolumn:name="Amount",type="string",JSONPath=".spec.amount"
-// +kubebuilder:printcolumn:name="UsedMemory",type="string",JSONPath=".status.usedResources.memory",priority=1
-// +kubebuilder:printcolumn:name="UsedCPU",type="string",JSONPath=".status.usedResources.cpu",priority=1
+// +kubebuilder:printcolumn:name="Alloc_Memory",type="string",JSONPath=".status.scheduling.usedResources.memory",priority=1
+// +kubebuilder:printcolumn:name="Billing_Alloc_Memory",type="string",JSONPath=".status.billing.usedResources.memory",priority=1
 // +kubebuilder:printcolumn:name="State",type="string",JSONPath=".spec.state"
 // +kubebuilder:printcolumn:name="Ready",type="string",JSONPath=".status.conditions[?(@.type=='Ready')].status"
 // +kubebuilder:printcolumn:name="StartTime",type="date",JSONPath=".spec.startTime",priority=1
 // +kubebuilder:printcolumn:name="Status",type="string",JSONPath=".status.statusSummary",priority=1
+// +kubebuilder:printcolumn:name="LastAllocationRefined",type="date",JSONPath=".status.lastAllocationImprovementAt",priority=1
 
 // CommittedResource is the Schema for the committedresources API
 type CommittedResource struct {

@@ -10,54 +10,102 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-func TestGetMaxSlotIndex_FindsHighestIndex(t *testing.T) {
-	reservations := []v1alpha1.Reservation{
-		{ObjectMeta: metav1.ObjectMeta{Name: "commitment-abc123-0"}},
-		{ObjectMeta: metav1.ObjectMeta{Name: "commitment-abc123-5"}},
-		{ObjectMeta: metav1.ObjectMeta{Name: "commitment-abc123-2"}},
+func makeReservations(names ...string) []v1alpha1.Reservation {
+	res := make([]v1alpha1.Reservation, len(names))
+	for i, n := range names {
+		res[i] = v1alpha1.Reservation{ObjectMeta: metav1.ObjectMeta{Name: n}}
+	}
+	return res
+}
+
+func TestGetMaxSlotIndex(t *testing.T) {
+	tests := []struct {
+		name  string
+		input []string
+		want  int
+	}{
+		{
+			name:  "finds highest index",
+			input: []string{"commitment-abc123-0", "commitment-abc123-5", "commitment-abc123-2"},
+			want:  5,
+		},
+		{
+			name:  "empty list",
+			input: []string{},
+			want:  -1,
+		},
+		{
+			name:  "invalid names — no valid index",
+			input: []string{"invalid-name", "commitment-abc123"}, // second: missing slot index
+			want:  -1,
+		},
+		{
+			name:  "generateName-style suffix — non-integer last segment skipped",
+			input: []string{"commitment-abc123-xk7mq"},
+			want:  -1,
+		},
+		{
+			name: "mixed list — generateName suffix skipped, parsable max returned",
+			// "commitment-abc-xk7mq" is skipped; parsable indices are 0 and 2 → max is 2
+			input: []string{"commitment-abc-2", "commitment-abc-xk7mq", "commitment-abc-0"},
+			want:  2,
+		},
+		{
+			// UUID last segment "446655440000" is a valid integer per strconv.Atoi.
+			// GetMaxSlotIndex is documented to skip only non-integer last segments, so it
+			// returns the parsed integer. This test makes that behaviour explicit.
+			name:  "UUID ending in digit segment — last segment parsed as large integer",
+			input: []string{"commitment-550e8400-e29b-41d4-a716-446655440000"},
+			want:  446655440000,
+		},
+		{
+			name:  "single valid element",
+			input: []string{"commitment-abc-7"},
+			want:  7,
+		},
 	}
 
-	maxIndex := GetMaxSlotIndex(reservations)
-	if maxIndex != 5 {
-		t.Errorf("expected max index 5, got %d", maxIndex)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := GetMaxSlotIndex(makeReservations(tc.input...))
+			if got != tc.want {
+				t.Errorf("GetMaxSlotIndex(%v) = %d, want %d", tc.input, got, tc.want)
+			}
+		})
 	}
 }
 
-func TestGetMaxSlotIndex_EmptyList(t *testing.T) {
-	maxIndex := GetMaxSlotIndex([]v1alpha1.Reservation{})
-	if maxIndex != -1 {
-		t.Errorf("expected -1 for empty list, got %d", maxIndex)
+func TestGetNextSlotIndex(t *testing.T) {
+	tests := []struct {
+		name  string
+		input []string
+		want  int
+	}{
+		{
+			name:  "increments by one",
+			input: []string{"commitment-abc123-0", "commitment-abc123-3"},
+			want:  4,
+		},
+		{
+			name:  "empty list returns 0",
+			input: []string{},
+			want:  0,
+		},
+		{
+			// generateName suffixes are skipped; parsable max is 2 → next is 3
+			name:  "mixed list — generateName suffix skipped, increments from parsable max",
+			input: []string{"commitment-abc-0", "commitment-abc-xk7mq", "commitment-abc-2"},
+			want:  3,
+		},
 	}
-}
 
-func TestGetMaxSlotIndex_InvalidNames(t *testing.T) {
-	reservations := []v1alpha1.Reservation{
-		{ObjectMeta: metav1.ObjectMeta{Name: "invalid-name"}},
-		{ObjectMeta: metav1.ObjectMeta{Name: "commitment-abc123"}}, // Missing slot index
-	}
-
-	maxIndex := GetMaxSlotIndex(reservations)
-	if maxIndex != -1 {
-		t.Errorf("expected -1 when no valid indices found, got %d", maxIndex)
-	}
-}
-
-func TestGetNextSlotIndex_IncrementsByOne(t *testing.T) {
-	reservations := []v1alpha1.Reservation{
-		{ObjectMeta: metav1.ObjectMeta{Name: "commitment-abc123-0"}},
-		{ObjectMeta: metav1.ObjectMeta{Name: "commitment-abc123-3"}},
-	}
-
-	nextIndex := GetNextSlotIndex(reservations)
-	if nextIndex != 4 {
-		t.Errorf("expected next index 4, got %d", nextIndex)
-	}
-}
-
-func TestGetNextSlotIndex_EmptyList(t *testing.T) {
-	nextIndex := GetNextSlotIndex([]v1alpha1.Reservation{})
-	if nextIndex != 0 {
-		t.Errorf("expected 0 for empty list, got %d", nextIndex)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := GetNextSlotIndex(makeReservations(tc.input...))
+			if got != tc.want {
+				t.Errorf("GetNextSlotIndex(%v) = %d, want %d", tc.input, got, tc.want)
+			}
+		})
 	}
 }
 
