@@ -347,6 +347,10 @@ func (m *mirrorer) mirrorResource(ctx context.Context, obj *unstructured.Unstruc
 			return fmt.Errorf("create resource: %w", err)
 		}
 		log.Printf("Created: %s", resourceID)
+		// Status is a subresource and is stripped on Create; apply it separately.
+		if err := m.updateStatus(ctx, targetInterface, obj, name); err != nil {
+			log.Printf("Warning: failed to update status for %s: %v", resourceID, err)
+		}
 		return nil
 	}
 

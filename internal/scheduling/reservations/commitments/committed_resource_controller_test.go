@@ -1261,6 +1261,27 @@ func TestCheckChildReservationStatus_GenerationGuard(t *testing.T) {
 			wantAnyFailed:  false,
 			wantReadySlots: 0,
 		},
+		{
+			// obsGen > gen is impossible in production but happens when mirroring: K8s resets
+			// generation to 1 on create while the copied status retains the production obsGen.
+			name:           "condition ObservedGeneration ahead of reservation generation, Ready=True: treated as current, allReady",
+			obsGen:         3, // obs ahead of reservation.Generation=2 (mirror scenario)
+			condStatus:     metav1.ConditionTrue,
+			wantAllReady:   true,
+			wantAnyFailed:  false,
+			wantReadySlots: 1,
+		},
+		{
+			name:            "condition ObservedGeneration ahead of reservation generation, Ready=False: treated as current failure",
+			obsGen:          3, // obs ahead of reservation.Generation=2 (mirror scenario)
+			condStatus:      metav1.ConditionFalse,
+			condMessage:     "no hosts available",
+			wantAllReady:    false,
+			wantAnyFailed:   true,
+			wantReadySlots:  0,
+			wantReason:      "insufficient capacity: 0/1 reservation slots could be placed",
+			wantFailedSlots: []string{"test-cr-0"},
+		},
 	}
 
 	for _, tt := range tests {
@@ -1301,7 +1322,7 @@ func TestCheckChildReservationStatus_GenerationGuard(t *testing.T) {
 			}
 
 			controller := &CommittedResourceController{Client: k8sClient, Scheme: scheme}
-			allReady, anyFailed, readySlots, reason, _, failedSlots, err := controller.checkChildReservationStatus(context.Background(), cr, 1)
+			allReady, anyFailed, readySlots, _, reason, _, failedSlots, err := controller.checkChildReservationStatus(context.Background(), cr, 1)
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
