@@ -48,9 +48,7 @@ type slotImprovementPass struct {
 // Phase 3 — global PAYG remapping: delete stranded slots, merge them if necessary, recreate on hosts with PAYG VM.
 //
 // Phases 1 and 2 only write annotations (AnnotationCandidateAllocation); they never
-// move or delete slots. Phase 3 is disruptive but only touches idle (unallocated) capacity.
-//
-// TODO: discuss if this logic should be a separate reconciler rather than inline in reconcileCommitted, to decouple improvement from acceptance.
+// move or delete slots. Phase 3 is disruptive and removes/creates slots as needed.
 func improveSlotAllocations(
 	ctx context.Context,
 	cr *v1alpha1.CommittedResource,
