@@ -334,20 +334,6 @@ func (p *filterWeigherPipeline[RequestType]) Run(request RequestType) (PipelineR
 	// Collect some metrics about the pipeline execution.
 	go p.monitor.observePipelineResult(request, hosts)
 
-	// Report the run on the happy path: which filter removed which hosts, how
-	// many hosts remain, and the raw final weights (for later debugging).
-	filterNames := make(map[string]struct{}, len(p.filtersOrder))
-	for _, name := range p.filtersOrder {
-		filterNames[name] = struct{}{}
-	}
-	traceLog.Info("scheduler: pipeline finished",
-		"hostsIn", len(hostsIn),
-		"hostsOut", len(hosts),
-		"remainingHosts", hosts,
-		"filteredOut", filterRemovals(hostsIn, filterStepResults, filterNames),
-		"weights", outWeights,
-	)
-
 	// Build step results from filters and weighers.
 	stepResults := filterStepResults
 	for _, weigherName := range p.weighersOrder {
@@ -371,41 +357,12 @@ func (p *filterWeigherPipeline[RequestType]) Run(request RequestType) (PipelineR
 	if len(hosts) > 0 {
 		result.TargetHost = &hosts[0]
 	}
-	return result, nil
-}
 
-// filterRemovals attributes each removed host to the filter that dropped it.
-//
-// A filter step's activations contain exactly the hosts that survived it, so a
-// host still present in the running set but absent from a filter's activations
-// was removed by that filter. The running set is narrowed step by step. Only
-// filter steps (names in filterNames) are considered — weigher steps keep every
-// host and so never drop any. Filters that removed nothing are omitted from the
-// result, and each removed-host list is sorted for stable output.
-func filterRemovals(hostsIn []string, stepResults []StepResult, filterNames map[string]struct{}) map[string][]string {
-	remaining := make(map[string]struct{}, len(hostsIn))
-	for _, host := range hostsIn {
-		remaining[host] = struct{}{}
-	}
-	removals := map[string][]string{}
-	for _, step := range stepResults {
-		if _, isFilter := filterNames[step.StepName]; !isFilter {
-			continue
-		}
-		var removed []string
-		for host := range remaining {
-			if _, survived := step.Activations[host]; !survived {
-				removed = append(removed, host)
-			}
-		}
-		if len(removed) == 0 {
-			continue
-		}
-		for _, host := range removed {
-			delete(remaining, host)
-		}
-		slices.Sort(removed)
-		removals[step.StepName] = removed
-	}
-	return removals
+	// Report the run on the happy path: the human-readable explanation already
+	// describes which filter removed which hosts and how the weighers ranked the
+	// survivors. Pass maxHosts=0 so the log lists every host (unlike the capped
+	// VM-facing explanation), giving a complete record for later debugging.
+	traceLog.Info("scheduler: pipeline finished", "explanation", GenerateExplanation(&result, nil, 0))
+
+	return result, nil
 }

@@ -256,7 +256,7 @@ func (httpAPI *httpAPI) NovaExternalScheduler(w http.ResponseWriter, r *http.Req
 			c.Respond(logger, http.StatusBadRequest, err, err.Error())
 			return
 		}
-		logger.V(1).Info("inferred pipeline name", "pipeline", requestData.Pipeline)
+		logger.Info("inferred pipeline name", "pipeline", requestData.Pipeline)
 	}
 
 	intent, err := requestData.GetIntent()
@@ -278,13 +278,13 @@ func (httpAPI *httpAPI) NovaExternalScheduler(w http.ResponseWriter, r *http.Req
 		// VM-resource creation.
 		switch {
 		case requestData.Options.ReadOnly:
-			logger.V(1).Info("skipping virtual machine creation, request is read-only", "instanceUUID", requestData.Spec.Data.InstanceUUID)
+			logger.Info("skipping virtual machine creation, request is read-only", "instanceUUID", requestData.Spec.Data.InstanceUUID)
 		case !httpAPI.featureGates.VirtualMachineCreation:
-			logger.V(1).Info("skipping virtual machine creation, feature gate disabled", "instanceUUID", requestData.Spec.Data.InstanceUUID)
+			logger.Info("skipping virtual machine creation, feature gate disabled", "instanceUUID", requestData.Spec.Data.InstanceUUID)
 		case !slices.Contains(api.NovaIntents, intent):
-			logger.V(1).Info("skipping virtual machine creation, intent not triggered by Nova", "instanceUUID", requestData.Spec.Data.InstanceUUID, "intent", intent)
+			logger.Info("skipping virtual machine creation, intent not triggered by Nova", "instanceUUID", requestData.Spec.Data.InstanceUUID, "intent", intent)
 		case schedReq.HypervisorFamily != api.HypervisorFamilyKVM:
-			logger.V(1).Info("skipping virtual machine creation, unsupported hypervisor type", "instanceUUID", requestData.Spec.Data.InstanceUUID)
+			logger.Info("skipping virtual machine creation, unsupported hypervisor type", "instanceUUID", requestData.Spec.Data.InstanceUUID)
 		default:
 			if upsertErr := httpAPI.vmHandler.Upsert(ctx, result, requestData, intent); upsertErr != nil {
 				if httpAPI.featureGates.VirtualMachineCreationMandatory {

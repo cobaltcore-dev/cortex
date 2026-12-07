@@ -16,6 +16,7 @@ func TestGenerateExplanation(t *testing.T) {
 		name     string
 		result   *PipelineResult
 		err      error
+		maxHosts int
 		expected string
 	}{
 		{
@@ -150,15 +151,31 @@ func TestGenerateExplanation(t *testing.T) {
 					TargetHost: ptr("host-000"),
 				}
 			}(),
+			maxHosts: MaxHostsInExplanation,
 			expected: "Started with 50 host(s).\n\n" +
 				"filter_big filtered out host-030, host-031, host-032, host-033, host-034, host-035, host-036, host-037, host-038, host-039 (and 10 more)\n\n" +
 				"30 hosts remaining (host-000, host-001, host-002, host-003, host-004, host-005, host-006, host-007, host-008, host-009 (and 20 more))\n\n" +
 				"Selected host: host-000.",
 		},
+		{
+			name: "maxHosts zero lists all hosts",
+			result: &PipelineResult{
+				RawInWeights: map[string]float64{"host-a": 1, "host-b": 1, "host-c": 1, "host-d": 1},
+				StepResults: []StepResult{
+					{StepName: "filter_x", Activations: map[string]float64{"host-a": 1}}, // drops b, c, d
+				},
+				TargetHost: ptr("host-a"),
+			},
+			maxHosts: 0,
+			expected: "Started with 4 host(s).\n\n" +
+				"filter_x filtered out host-b, host-c, host-d\n\n" +
+				"1 hosts remaining (host-a)\n\n" +
+				"Selected host: host-a.",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := GenerateExplanation(tt.result, tt.err)
+			got := GenerateExplanation(tt.result, tt.err, tt.maxHosts)
 			if got != tt.expected {
 				t.Errorf("GenerateExplanation() =\n%q\nwant:\n%q", got, tt.expected)
 			}

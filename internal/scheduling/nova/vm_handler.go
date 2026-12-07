@@ -49,7 +49,7 @@ func (h *VirtualMachineHandler) Upsert(ctx context.Context, result compute.Place
 
 	// The explanation is a VM-creation concern, so it is generated here from the
 	// pipeline result and recorded on the VM's cortex spec.
-	explanation := lib.GenerateExplanation(&result, nil)
+	explanation := lib.GenerateExplanation(&result, nil, lib.MaxHostsInExplanation)
 
 	// We derive hierarchical location information (region and az) from the
 	// target host (i.e. the first host in the list). This assumes that all

@@ -9,14 +9,17 @@ import (
 	"strings"
 )
 
-// maxHostsInExplanation caps how many host names are listed per line in a
-// generated explanation before the remainder is summarized as a count.
-const maxHostsInExplanation = 10
+// MaxHostsInExplanation caps how many host names are listed per line in a
+// generated explanation before the remainder is summarized as a count. It is
+// the default cap callers pass to GenerateExplanation for user-facing output
+// (e.g. the Nova VM's CortexSpec.Explanation); pass 0 to list all hosts.
+const MaxHostsInExplanation = 10
 
-// joinHostsCapped joins up to max host names. If hosts exceeds max, it appends
-// a count of the omitted entries, e.g. "host-a, host-b (and 48 more)".
+// joinHostsCapped joins up to maxHosts host names. A maxHosts of 0 (or negative)
+// lists all of them. If hosts exceeds maxHosts, it appends a count of the
+// omitted entries, e.g. "host-a, host-b (and 48 more)".
 func joinHostsCapped(hosts []string, maxHosts int) string {
-	if len(hosts) <= maxHosts {
+	if maxHosts <= 0 || len(hosts) <= maxHosts {
 		return strings.Join(hosts, ", ")
 	}
 	return fmt.Sprintf("%s (and %d more)", strings.Join(hosts[:maxHosts], ", "), len(hosts)-maxHosts)
@@ -25,9 +28,10 @@ func joinHostsCapped(hosts []string, maxHosts int) string {
 // GenerateExplanation produces a human-readable explanation from a pipeline
 // result. On failure it includes the error. On success it describes which
 // pipeline steps filtered out which hosts and, for the surviving hosts, how the
-// weighers ranked them (via ExplainWeighing). Consumers propagate the result to
-// the scheduled resource (e.g. the Nova VM's CortexSpec.Explanation).
-func GenerateExplanation(result *PipelineResult, pipelineErr error) string {
+// weighers ranked them (via ExplainWeighing). Per-line host lists are capped at
+// maxHosts names (0 lists all). Consumers propagate the result to the scheduled
+// resource (e.g. the Nova VM's CortexSpec.Explanation) or log it.
+func GenerateExplanation(result *PipelineResult, pipelineErr error, maxHosts int) string {
 	if pipelineErr != nil {
 		return fmt.Sprintf("Pipeline run failed: %s.", pipelineErr.Error())
 	}
@@ -80,7 +84,7 @@ func GenerateExplanation(result *PipelineResult, pipelineErr error) string {
 			}
 			fmt.Fprintf(&sb, "%s filtered out %s\n",
 				step.StepName,
-				joinHostsCapped(removed, maxHostsInExplanation),
+				joinHostsCapped(removed, maxHosts),
 			)
 		}
 	}
@@ -93,7 +97,7 @@ func GenerateExplanation(result *PipelineResult, pipelineErr error) string {
 	sort.Strings(remaining)
 	fmt.Fprintf(&sb, "\n%d hosts remaining (%s)\n",
 		len(remaining),
-		joinHostsCapped(remaining, maxHostsInExplanation),
+		joinHostsCapped(remaining, maxHosts),
 	)
 
 	if result.TargetHost != nil {
