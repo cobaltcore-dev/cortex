@@ -246,6 +246,9 @@ cortex-scheduling-controllers:
     # Minimum time between two consecutive capacity reconcile runs.
     # Prevents back-to-back reconciles on rapid watch events.
     capacityMinReconcileInterval: 30s
+    # If true, enables GC of committed-resource reservations placed on hosts no longer
+    # in the allowed set of hosts for the flavor group.
+    enableGCMisplacedReservations: true
     # If true, the external scheduler API will limit the list of hosts in its
     # response to those included in the scheduling request.
     novaLimitHostsToRequest: true
