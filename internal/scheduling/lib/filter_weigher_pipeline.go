@@ -360,9 +360,8 @@ func (p *filterWeigherPipeline[RequestType]) Run(request RequestType) (PipelineR
 
 	// Report the run on the happy path: the human-readable explanation already
 	// describes which filter removed which hosts and how the weighers ranked the
-	// survivors. Pass maxHosts=0 so the log lists every host (unlike the capped
-	// VM-facing explanation), giving a complete record for later debugging.
-	traceLog.Info("scheduler: pipeline finished", "explanation", GenerateExplanation(&result, nil, 0))
+	// surviving hosts, giving a complete record for later debugging.
+	traceLog.Info("scheduler: pipeline finished", "explanation", GenerateExplanation(&result, nil))
 
 	return result, nil
 }
