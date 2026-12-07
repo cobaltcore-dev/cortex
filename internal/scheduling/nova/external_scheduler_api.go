@@ -324,6 +324,10 @@ func (httpAPI *httpAPI) NovaExternalScheduler(w http.ResponseWriter, r *http.Req
 		c.Respond(logger, http.StatusInternalServerError, err, fmt.Sprintf("failed to process scheduling decision: %v", err))
 		return
 	}
+	// Log the human-readable explanation of the run as a persistent record for
+	// later debugging: which filter removed which hosts and how the weighers
+	// ranked the survivors.
+	logger.Info("scheduler: pipeline finished", "explanation", scheduling.GenerateExplanation(&result, nil))
 	hosts := result.OrderedHosts
 	if httpAPI.config.NovaLimitHostsToRequest {
 		hosts = limitHostsToRequest(requestData, hosts)

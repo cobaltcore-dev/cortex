@@ -357,11 +357,5 @@ func (p *filterWeigherPipeline[RequestType]) Run(request RequestType) (PipelineR
 	if len(hosts) > 0 {
 		result.TargetHost = &hosts[0]
 	}
-
-	// Report the run on the happy path: the human-readable explanation already
-	// describes which filter removed which hosts and how the weighers ranked the
-	// surviving hosts, giving a complete record for later debugging.
-	traceLog.Info("scheduler: pipeline finished", "explanation", GenerateExplanation(&result, nil))
-
 	return result, nil
 }
