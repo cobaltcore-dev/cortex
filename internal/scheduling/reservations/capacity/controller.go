@@ -632,8 +632,8 @@ func (c *Reconciler) reconcileAZ(
 		}
 	}
 
-	if c.config.EnableGCOutdatedCRSlots {
-		c.gcDriftedCRSlots(ctx, results, az, hvByName, reservations, logger)
+	if c.config.EnableGCMisplacedReservations {
+		c.gcMisplacedReservations(ctx, results, az, hvByName, reservations, logger)
 	}
 }
 
@@ -1088,15 +1088,15 @@ func (c *Reconciler) sumCommittedCapacity(ctx context.Context, groupName, az str
 	return total, nil
 }
 
-// gcDriftedCRSlots deletes committed-resource reservation slots that are placed on hosts
+// gcMisplacedReservations deletes committed-resource reservations that are placed on hosts
 // no longer structurally allowed for their flavor group. It is called once per AZ from
 // reconcileAZ after all probeGroup results are ready.
 //
-// A slot is deleted when: Status.Host is set, its flavor group is known, the host is in
+// A reservation is deleted when: Status.Host is set, its flavor group is known, the host is in
 // this AZ, and the host is NOT in the flavor group's empty-datacenter allowed host set
 // (smallestTotalCandidates). Fail-open: groups where allFresh=false or
-// smallestTotalCandidates is nil are skipped, never deleted. Returns the number of slots deleted.
-func (c *Reconciler) gcDriftedCRSlots(
+// smallestTotalCandidates is nil are skipped, never deleted. Returns the number of reservations deleted.
+func (c *Reconciler) gcMisplacedReservations(
 	ctx context.Context,
 	results []probeGroupResult,
 	az string,
@@ -1125,7 +1125,7 @@ func (c *Reconciler) gcDriftedCRSlots(
 	// at zero as soon as the GC flag is active, even when no slots are deleted this cycle.
 	if c.monitor != nil {
 		for groupName := range allowedByGroup {
-			c.monitor.InitDriftedCRSlotGCMetric(groupName, az)
+			c.monitor.InitMisplacedReservationGCMetric(groupName, az)
 		}
 	}
 
@@ -1158,19 +1158,19 @@ func (c *Reconciler) gcDriftedCRSlots(
 		if _, hostOK := allowed[host]; hostOK {
 			continue // host is structurally allowed
 		}
-		logger.Info("gc: deleting drifted CR reservation slot — host not in flavor group allowed set",
+		logger.Info("gc: deleting misplaced CR reservation — host not in flavor group allowed set",
 			"reservation", res.Name, "flavorGroup", group, "host", host, "az", az)
 		if err := c.client.Delete(ctx, res); client.IgnoreNotFound(err) != nil {
-			logger.Error(err, "gc: failed to delete drifted CR reservation slot", "reservation", res.Name)
+			logger.Error(err, "gc: failed to delete misplaced CR reservation", "reservation", res.Name)
 			continue
 		}
 		if c.monitor != nil {
-			c.monitor.RecordDriftedCRSlotGCd(group, az)
+			c.monitor.RecordMisplacedReservationGCd(group, az)
 		}
 		deleted++
 	}
 	if deleted > 0 {
-		logger.Info("gc: drifted CR reservation slots deleted", "az", az, "count", deleted)
+		logger.Info("gc: misplaced CR reservations deleted", "az", az, "count", deleted)
 	}
 	return deleted
 }

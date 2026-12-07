@@ -1490,7 +1490,7 @@ func newCRReservation(name, flavorGroup, host string) *v1alpha1.Reservation {
 	}
 }
 
-func TestGcDriftedCRSlots(t *testing.T) {
+func TestGcMisplacedReservations(t *testing.T) {
 	const az = "qa-de-1a"
 	const otherAZ = "qa-de-1b"
 
@@ -1662,10 +1662,10 @@ func TestGcDriftedCRSlots(t *testing.T) {
 			for _, r := range tc.reservations {
 				items = append(items, *r)
 			}
-			deleted := ctrl.gcDriftedCRSlots(context.Background(), tc.results, az, tc.hvByName, items, log.WithValues())
+			deleted := ctrl.gcMisplacedReservations(context.Background(), tc.results, az, tc.hvByName, items, log.WithValues())
 
 			if deleted != tc.wantDeleted {
-				t.Errorf("gcDriftedCRSlots() deleted %d, want %d", deleted, tc.wantDeleted)
+				t.Errorf("gcMisplacedReservations() deleted %d, want %d", deleted, tc.wantDeleted)
 			}
 
 			var remaining v1alpha1.ReservationList

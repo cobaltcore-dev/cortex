@@ -29,10 +29,10 @@ type Config struct {
 	// This pipeline considers current VM allocations to determine remaining placement capacity.
 	PlaceablePipeline string `json:"capacityPlaceablePipeline"`
 
-	// EnableGCOutdatedCRSlots enables the GC pass that deletes committed-resource reservation
-	// slots placed on hosts no longer in the structurally allowed set for their flavor group.
+	// EnableGCMisplacedReservations enables the GC pass that deletes committed-resource reservations
+	// placed on hosts no longer in the structurally allowed set for their flavor group.
 	// Defaults to false. Enable once validated in a lower environment.
-	EnableGCOutdatedCRSlots bool `json:"capacityEnableGCOutdatedCRSlots"`
+	EnableGCMisplacedReservations bool `json:"enableGCMisplacedReservations"`
 }
 
 // ApplyDefaults fills in any unset values with defaults.

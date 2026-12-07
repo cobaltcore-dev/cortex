@@ -39,7 +39,7 @@ type Monitor struct {
 	exclusivelyFailoverReservedGiB    *prometheus.GaugeVec
 	exclusivelyFailoverReservedSlots  *prometheus.GaugeVec
 	readyGauge                        *prometheus.GaugeVec
-	driftedCRSlotsGCd                 *prometheus.CounterVec
+	misplacedReservationsGCd          *prometheus.CounterVec
 }
 
 // NewMonitor creates a new Monitor that reads FlavorGroupCapacity CRDs.
@@ -114,26 +114,26 @@ func NewMonitor(c client.Client) Monitor {
 			Name: "cortex_committed_resource_capacity_ready",
 			Help: "1 if the FlavorGroupCapacity CRD is Ready (all scheduler probes succeeded), 0 otherwise.",
 		}, capacityLabels),
-		driftedCRSlotsGCd: prometheus.NewCounterVec(prometheus.CounterOpts{
-			Name: "cortex_capacity_gc_drifted_cr_slots_total",
-			Help: "Total number of committed-resource reservation slots deleted because their host is no longer in the structurally allowed set for the flavor group.",
+		misplacedReservationsGCd: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "cortex_capacity_gc_misplaced_reservations_total",
+			Help: "Total number of committed-resource reservations deleted because their host is no longer in the structurally allowed set for the flavor group.",
 		}, capacityLabels),
 	}
 }
 
-// InitDriftedCRSlotGCMetric registers the GC counter at zero for the given labels so the
-// metric is visible in Prometheus as soon as the GC flag is active, even when no slots
+// InitMisplacedReservationGCMetric registers the GC counter at zero for the given labels so the
+// metric is visible in Prometheus as soon as the GC flag is active, even when no reservations
 // are deleted in a cycle.
-func (m *Monitor) InitDriftedCRSlotGCMetric(flavorGroup, az string) {
-	m.driftedCRSlotsGCd.With(prometheus.Labels{
+func (m *Monitor) InitMisplacedReservationGCMetric(flavorGroup, az string) {
+	m.misplacedReservationsGCd.With(prometheus.Labels{
 		"flavor_group": flavorGroup,
 		"az":           az,
 	}).Add(0)
 }
 
-// RecordDriftedCRSlotGCd increments the counter for GC-deleted drifted CR reservation slots.
-func (m *Monitor) RecordDriftedCRSlotGCd(flavorGroup, az string) {
-	m.driftedCRSlotsGCd.With(prometheus.Labels{
+// RecordMisplacedReservationGCd increments the counter for GC-deleted misplaced CR reservations.
+func (m *Monitor) RecordMisplacedReservationGCd(flavorGroup, az string) {
+	m.misplacedReservationsGCd.With(prometheus.Labels{
 		"flavor_group": flavorGroup,
 		"az":           az,
 	}).Inc()
@@ -158,7 +158,7 @@ func (m *Monitor) Describe(ch chan<- *prometheus.Desc) {
 	m.exclusivelyFailoverReservedGiB.Describe(ch)
 	m.exclusivelyFailoverReservedSlots.Describe(ch)
 	m.readyGauge.Describe(ch)
-	m.driftedCRSlotsGCd.Describe(ch)
+	m.misplacedReservationsGCd.Describe(ch)
 }
 
 // Collect implements prometheus.Collector — lists all FlavorGroupCapacity CRDs and exports gauges.
@@ -266,5 +266,5 @@ func (m *Monitor) Collect(ch chan<- prometheus.Metric) {
 	m.exclusivelyFailoverReservedGiB.Collect(ch)
 	m.exclusivelyFailoverReservedSlots.Collect(ch)
 	m.readyGauge.Collect(ch)
-	m.driftedCRSlotsGCd.Collect(ch)
+	m.misplacedReservationsGCd.Collect(ch)
 }
