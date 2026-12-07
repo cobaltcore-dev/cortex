@@ -15,7 +15,7 @@ import (
 
 var (
 	capacityLabels       = []string{"flavor_group", "az"}
-	capacityFlavorLabels = []string{"flavor_group", "az", "flavor_name"}
+	capacityFlavorLabels = []string{"flavor_group", "az", "flavor_name", "is_smallest"}
 )
 
 // Monitor provides Prometheus metrics for FlavorGroupCapacity CRDs.
@@ -199,6 +199,7 @@ func (m *Monitor) Collect(ch chan<- prometheus.Metric) {
 			"flavor_group": crd.Spec.FlavorGroup,
 			"az":           crd.Spec.AvailabilityZone,
 			"flavor_name":  crd.Status.SmallestFlavorName,
+			"is_smallest":  "true",
 		}
 		m.committedCapacityGiB.With(groupAZLabels).Set(float64(crd.Status.CommittedCapacityBytes) / (1024 * 1024 * 1024))
 		m.committedReservations.With(groupAZLabels).Set(float64(crd.Status.CommittedCapacity))
@@ -231,10 +232,15 @@ func (m *Monitor) Collect(ch chan<- prometheus.Metric) {
 		m.readyGauge.With(groupAZLabels).Set(readyVal)
 
 		for _, f := range crd.Status.Flavors {
+			isSmallest := "false"
+			if f.FlavorName == crd.Status.SmallestFlavorName {
+				isSmallest = "true"
+			}
 			flavorLabels := prometheus.Labels{
 				"flavor_group": crd.Spec.FlavorGroup,
 				"az":           crd.Spec.AvailabilityZone,
 				"flavor_name":  f.FlavorName,
+				"is_smallest":  isSmallest,
 			}
 			m.vmSlotsEmpty.With(flavorLabels).Set(float64(f.TotalCapacityVMSlots))
 			m.vmSlotsPlaceable.With(flavorLabels).Set(float64(f.PlaceableVMs))
