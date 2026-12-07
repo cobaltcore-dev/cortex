@@ -1,0 +1,637 @@
+# Copyright SAP SE
+# SPDX-License-Identifier: Apache-2.0
+
+# NOTE: This file is rendered by Helm. Prometheus templating directives
+# (e.g. {{ "{{" }} $labels.foo {{ "}}" }}) must be escaped using Style B:
+# replace the outer `{{` and `}}` with `{{ "{{" }}` and `{{ "}}" }}`.
+
+# KVM-only alerting rules. These reference metrics that are only exported when
+# the KVM feature set is enabled (committed resources / Limes LIQUID
+# integration, in-flight reservations, failover and host oversubscription). In
+# non-KVM regions the metrics are never emitted, so keeping the rules here
+# behind .Values.kvm.enabled avoids spurious absent-metric alerts. Mirrors the
+# datasources_kvm.yaml / knowledges_kvm.yaml / kpis_kvm.yaml / pipelines_kvm.yaml
+# split convention.
+
+{{- if and .Values.alerts.enabled .Values.kvm.enabled }}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: cortex-nova-kvm-alerts
+  labels:
+    type: alerting-rules
+    prometheus: {{ required ".Values.alerts.prometheus missing" .Values.alerts.prometheus | quote }}
+spec:
+  groups:
+  - name: cortex-nova-kvm-alerts
+    rules:
+    - alert: CortexNovaInFlightReservationsBacklogGrowing
+      # Alert when the number of in-flight reservations stuck with
+      # reason=InstanceNotFound is trending upwards over a long window,
+      # rather than staying roughly the same or draining down. A healthy
+      # scheduler-hypervisor loop should quickly resolve in-flight
+      # reservations once the VM shows up on any hypervisor; a sustained
+      # positive derivative indicates the backlog is not being worked off.
+      #
+      # deriv() over 1h returns the per-second slope of the gauge; multiplied
+      # by 3600 it becomes "expected growth per hour". We require this to be
+      # meaningfully positive AND the current count to be non-trivial, so we
+      # don't page on a single lingering reservation.
+      expr: |
+        deriv(cortex_reservation_state{domain="nova",type="InFlightReservation",state="unknown",reason="InstanceNotFound"}[1h]) * 3600 > 5
+        and
+        cortex_reservation_state{domain="nova",type="InFlightReservation",state="unknown",reason="InstanceNotFound"} > 10
+      for: 2h
+      labels:
+{{- if .Values.alerts.persesDashboardBaseURL }}
+        persesDashboard: "{{ .Values.alerts.persesDashboardBaseURL }}/cortex_status?var-service=cortex-nova-metrics"
+{{- end }}
+        context: reservations
+        service: cortex
+        severity: warning
+        support_group: workload-management
+        playbook: docs/support/playbook/cortex/alerts/unready
+      annotations:
+        summary: "In-flight reservation backlog with reason=InstanceNotFound keeps growing"
+        description: >
+          The number of in-flight reservations that have not yet observed
+          their VM on any hypervisor (reason=InstanceNotFound) has been
+          increasing steadily for at least two hours. Normally these
+          reservations resolve once the hypervisor operator reports the
+          instance; a sustained positive trend suggests either VMs are not
+          landing on hypervisors, or the hypervisor status feed is stalled,
+          or the in-flight reservation controller is not pruning cleanly.
+          Investigate the hypervisor operator, the nova build pipeline, and
+          the in-flight reservation controller logs.
+
+    - alert: CortexNovaDoesntFindValidKVMHosts
+      expr: sum by (az, hvtype) (increase(cortex_vm_faults{hvtype=~"CH|QEMU",faultmsg=~".*No valid host was found.*",faultmsg!~".*No such host.*"}[5m])) > 0
+      for: 5m
+      labels:
+{{- if .Values.alerts.persesDashboardBaseURL }}
+        persesDashboard: "{{ .Values.alerts.persesDashboardBaseURL }}/cortex_status?var-service=cortex-nova-metrics"
+{{- end }}
+        context: scheduling
+        service: cortex
+        severity: warning
+        support_group: workload-management
+        playbook: docs/support/playbook/cortex/alerts/scheduling
+      annotations:
+        summary: "Nova scheduling cannot find valid KVM hosts"
+        description: >
+          Cortex is seeing new faulty vms in `{{ "{{" }} $labels.az {{ "}}" }}` where Nova scheduling
+          failed to find a valid `{{ "{{" }} $labels.hvtype {{ "}}" }}` host. This may indicate
+          capacity issues, misconfigured filters, or resource constraints in the
+          datacenter. Investigate the affected VMs and hypervisor availability.
+
+    # Committed Resource Info API
+    - alert: CortexNovaCommittedResourceInfoUnavailable
+      expr: |
+        rate(cortex_committed_resource_info_api_requests_total{service="cortex-nova-metrics", status_code="503"}[5m]) > 0
+      for: 5m
+      labels:
+{{- if .Values.alerts.persesDashboardBaseURL }}
+        persesDashboard: "{{ .Values.alerts.persesDashboardBaseURL }}/cortex_status?var-service=cortex-nova-metrics"
+{{- end }}
+        context: committed-resource-api
+        service: cortex
+        severity: warning
+        support_group: workload-management
+        playbook: docs/support/playbook/cortex/alerts/committed-resource-api-errors
+      annotations:
+        summary: "Committed Resource info API is unavailable"
+        description: >
+          The committed resource info API (Limes LIQUID integration) has been returning
+          503 Service Unavailable for more than 5 minutes. This typically means the
+          flavor group knowledge CRD is not ready or missing. Limes cannot discover
+          available committed resources until the issue is resolved.
+
+    # Committed Resource Change API
+    - alert: CortexNovaCommittedResourceChangeErrors
+      expr: |
+        rate(cortex_committed_resource_change_api_requests_total{service="cortex-nova-metrics", status_code=~"5.."}[5m]) > 0
+      for: 5m
+      labels:
+{{- if .Values.alerts.persesDashboardBaseURL }}
+        persesDashboard: "{{ .Values.alerts.persesDashboardBaseURL }}/cortex_status?var-service=cortex-nova-metrics"
+{{- end }}
+        context: committed-resource-api
+        service: cortex
+        severity: warning
+        support_group: workload-management
+        playbook: docs/support/playbook/cortex/alerts/committed-resource-api-errors
+      annotations:
+        summary: "Committed Resource change API HTTP 5xx errors"
+        description: >
+          The committed resource change API (Limes LIQUID integration) is returning
+          HTTP 5xx errors. This is not expected and indicates an internal problem
+          processing commitment changes. Limes will retry, but new commitments may
+          not be fulfilled until the issue is resolved.
+
+    - alert: CortexNovaCommittedResourceChangeInternalErrors
+      expr: |
+        rate(cortex_committed_resource_change_api_commitment_changes_total{
+          service="cortex-nova-metrics",
+          result="error",
+          dry_run="false"
+        }[5m]) > 0
+      for: 5m
+      labels:
+{{- if .Values.alerts.persesDashboardBaseURL }}
+        persesDashboard: "{{ .Values.alerts.persesDashboardBaseURL }}/cortex_status?var-service=cortex-nova-metrics"
+{{- end }}
+        context: committed-resource-api
+        service: cortex
+        severity: warning
+        support_group: workload-management
+        playbook: docs/support/playbook/cortex/alerts/committed-resource-api-errors
+      annotations:
+        summary: "Committed resource change API returning internal errors"
+        description: >
+          The committed resource change API encountered internal errors processing commitment
+          changes (not capacity rejections). Limes will retry, but new commitments may not be
+          fulfilled until the issue is resolved. Search logs for msg="commitment change internal
+          error" or msg="dry run internal error" to find the full error detail.
+
+    - alert: CortexNovaCommittedResourceRejectionRateTooHigh
+      expr: |
+        (
+          sum(rate(cortex_committed_resource_change_api_commitment_changes_total{service="cortex-nova-metrics", result="rejected", dry_run="false"}[1h]))
+          / sum(rate(cortex_committed_resource_change_api_commitment_changes_total{service="cortex-nova-metrics", result=~"rejected|accepted", dry_run="false"}[1h]))
+        ) > 0.3
+        and on() sum(rate(cortex_committed_resource_change_api_commitment_changes_total{service="cortex-nova-metrics", result=~"rejected|accepted", dry_run="false"}[1h])) > 0
+      for: 30m
+      labels:
+{{- if .Values.alerts.persesDashboardBaseURL }}
+        persesDashboard: "{{ .Values.alerts.persesDashboardBaseURL }}/cortex_status?var-service=cortex-nova-metrics"
+{{- end }}
+        context: committed-resource-api
+        service: cortex
+        severity: warning
+        support_group: workload-management
+        playbook: docs/support/playbook/cortex/alerts/committed-resource-performance
+      annotations:
+        summary: "Committed Resource rejection rate too high ({{ "{{" }} $value | humanizePercentage {{ "}}" }})"
+        description: >
+          More than 30% of commitment changes have been rejected over the last hour.
+          This may indicate insufficient capacity to fulfill new commitments. Rejected
+          commitments are rolled back.
+
+    - alert: CortexNovaCommittedResourceBadRequests
+      expr: |
+        rate(cortex_committed_resource_change_api_commitment_changes_total{
+          service="cortex-nova-metrics",
+          result="bad_request"
+        }[10m]) > 0
+      for: 30m
+      labels:
+{{- if .Values.alerts.persesDashboardBaseURL }}
+        persesDashboard: "{{ .Values.alerts.persesDashboardBaseURL }}/cortex_status?var-service=cortex-nova-metrics"
+{{- end }}
+        context: committed-resource-api
+        service: cortex
+        severity: info
+        support_group: workload-management
+      annotations:
+        summary: "Committed resource change API receiving bad requests"
+        description: >
+          The committed resource change API has been receiving requests with invalid parameters
+          (e.g. unknown availability zone) for more than 30 minutes. This likely indicates a
+          misconfiguration in Limes or the caller. Search logs for msg="commitment change bad
+          request" or msg="dry run bad request" to identify the invalid parameter.
+
+    - alert: CortexNovaCommittedResourceTimeoutsTooHigh
+      expr: increase(cortex_committed_resource_change_api_timeouts_total{service="cortex-nova-metrics", dry_run="false"}[10m]) > 0
+      for: 1m
+      labels:
+{{- if .Values.alerts.persesDashboardBaseURL }}
+        persesDashboard: "{{ .Values.alerts.persesDashboardBaseURL }}/cortex_status?var-service=cortex-nova-metrics"
+{{- end }}
+        context: committed-resource-api
+        service: cortex
+        severity: warning
+        support_group: workload-management
+        playbook: docs/support/playbook/cortex/alerts/committed-resource-performance
+      annotations:
+        summary: "Committed Resource change API timeout detected"
+        description: >
+          A commitment change request timed out after the configured deadline.
+          Timeouts indicate the scheduling pipeline could not place reservations in time.
+          Affected changes are rolled back. Investigate scheduler performance or reservation backlog.
+
+    - alert: CortexNovaCommittedResourceChangeLatencyTooHigh
+      expr: |
+        histogram_quantile(0.95, sum(rate(cortex_committed_resource_change_api_request_duration_seconds_bucket{service="cortex-nova-metrics", dry_run="false"}[5m])) by (le)) >= 10
+        and on() sum(rate(cortex_committed_resource_change_api_requests_total{service="cortex-nova-metrics", dry_run="false"}[5m])) > 0
+      for: 5m
+      labels:
+{{- if .Values.alerts.persesDashboardBaseURL }}
+        persesDashboard: "{{ .Values.alerts.persesDashboardBaseURL }}/cortex_status?var-service=cortex-nova-metrics"
+{{- end }}
+        context: committed-resource-api
+        service: cortex
+        severity: warning
+        support_group: workload-management
+        playbook: docs/support/playbook/cortex/alerts/committed-resource-performance
+      annotations:
+        summary: "Committed Resource change API p95 latency >= 10s"
+        description: >
+          The committed resource change API p95 latency has reached or exceeded 10 seconds,
+          approaching the configured watch timeout. Requests close to the timeout are at risk
+          of being rolled back. Investigate scheduler performance or reservation backlog.
+
+    # Committed Resource Capacity API
+    - alert: CortexNovaCommittedResourceCapacityErrors
+      expr: |
+        rate(cortex_committed_resource_capacity_api_requests_total{service="cortex-nova-metrics", status_code=~"5.."}[5m]) > 0
+      for: 5m
+      labels:
+{{- if .Values.alerts.persesDashboardBaseURL }}
+        persesDashboard: "{{ .Values.alerts.persesDashboardBaseURL }}/cortex_status?var-service=cortex-nova-metrics"
+{{- end }}
+        context: committed-resource-api
+        service: cortex
+        severity: warning
+        support_group: workload-management
+        playbook: docs/support/playbook/cortex/alerts/committed-resource-capacity
+      annotations:
+        summary: "Committed Resource capacity API HTTP 5xx errors"
+        description: >
+          The committed resource capacity API (Limes LIQUID integration) is returning
+          HTTP 5xx errors. This indicates internal problems calculating cluster capacity.
+          Limes may receive stale or incomplete capacity data.
+
+    - alert: CortexNovaCommittedResourceCapacityDroppedToZero
+      expr: |
+        (cortex_committed_resource_reported_capacity{service="cortex-nova-metrics"} == 0)
+        and on(resource, az, unit_size) (max_over_time(cortex_committed_resource_reported_capacity{service="cortex-nova-metrics"}[1w]) > 0)
+      for: 5m
+      labels:
+{{- if .Values.alerts.persesDashboardBaseURL }}
+        persesDashboard: "{{ .Values.alerts.persesDashboardBaseURL }}/cortex_status?var-service=cortex-nova-metrics"
+{{- end }}
+        context: committed-resource-api
+        service: cortex
+        severity: warning
+        support_group: workload-management
+        playbook: docs/support/playbook/cortex/alerts/committed-resource-capacity
+      annotations:
+        summary: "Committed Resource capacity for {{ "{{" }} $labels.resource {{ "}}" }} in {{ "{{" }} $labels.az {{ "}}" }} dropped to zero"
+        description: >
+          The reported capacity for committed resource {{ "{{" }} $labels.resource {{ "}}" }} in
+          availability zone {{ "{{" }} $labels.az {{ "}}" }} has dropped from a positive value to zero.
+          This may mean hypervisors in that AZ are fully utilized for the corresponding
+          flavor group and no further committed resources can be placed there.
+
+    - alert: CortexNovaFlavorBecameUnplaceable
+      expr: |
+        cortex_committed_resource_capacity_vm_slots_empty_datacenter{service="cortex-nova-metrics"} == 0
+        and on(flavor_group, az, flavor_name)
+        (max_over_time(cortex_committed_resource_capacity_vm_slots_empty_datacenter{service="cortex-nova-metrics"}[1w]) > 0)
+      for: 5m
+      labels:
+{{- if .Values.alerts.persesDashboardBaseURL }}
+        persesDashboard: "{{ .Values.alerts.persesDashboardBaseURL }}/cortex_status?var-service=cortex-nova-metrics"
+{{- end }}
+        context: committed-resource-capacity
+        service: cortex
+        severity: warning
+        support_group: workload-management
+        playbook: docs/support/playbook/cortex/alerts/committed-resource-capacity
+      annotations:
+        summary: "Nova flavor {{ "{{" }} $labels.flavor_name {{ "}}" }} in group {{ "{{" }} $labels.flavor_group {{ "}}" }} AZ {{ "{{" }} $labels.az {{ "}}" }} became unplaceable"
+        description: >
+          The flavor had placeable slots within the last week but now reports 0 slots on an empty datacenter.
+          This indicates a broken flavor configuration.
+
+    - alert: CortexNovaFlavorGroupSmallestFlavorBroken
+      expr: |
+        cortex_committed_resource_capacity_vm_slots_empty_datacenter{is_smallest="true", service="cortex-nova-metrics"} == 0
+        and on(flavor_group, az)
+        (max_over_time(cortex_committed_resource_capacity_vm_slots_empty_datacenter{is_smallest="true", service="cortex-nova-metrics"}[1w]) > 0)
+      for: 5m
+      labels:
+{{- if .Values.alerts.persesDashboardBaseURL }}
+        persesDashboard: "{{ .Values.alerts.persesDashboardBaseURL }}/cortex_status?var-service=cortex-nova-metrics"
+{{- end }}
+        context: committed-resource-capacity
+        service: cortex
+        severity: warning
+        support_group: workload-management
+        playbook: docs/support/playbook/cortex/alerts/committed-resource-capacity
+      annotations:
+        summary: "Nova flavor group {{ "{{" }} $labels.flavor_group {{ "}}" }} in AZ {{ "{{" }} $labels.az {{ "}}" }} smallest flavor became unplaceable"
+        description: >
+          The smallest flavor of this group had placeable slots within the last week but now reports 0 slots on an empty datacenter.
+          This indicates broken capacity for the entire flavor group.
+
+    - alert: CortexNovaCommittedResourceCapacityNotReady
+      expr: |
+        cortex_committed_resource_capacity_ready{service="cortex-nova-metrics"} == 0
+      for: 10m
+      labels:
+{{- if .Values.alerts.persesDashboardBaseURL }}
+        persesDashboard: "{{ .Values.alerts.persesDashboardBaseURL }}/cortex_status?var-service=cortex-nova-metrics"
+{{- end }}
+        context: committed-resource-capacity
+        service: cortex
+        severity: warning
+        support_group: workload-management
+        playbook: docs/support/playbook/cortex/alerts/committed-resource-capacity
+      annotations:
+        summary: "FlavorGroupCapacity for {{ "{{" }} $labels.flavor_group {{ "}}" }} in {{ "{{" }} $labels.az {{ "}}" }} has been not-ready for >10 minutes"
+        description: >
+          The FlavorGroupCapacity CRD for flavor group {{ "{{" }} $labels.flavor_group {{ "}}" }}
+          in availability zone {{ "{{" }} $labels.az {{ "}}" }} has had Ready=False for more than
+          10 minutes. The capacity controller failed to complete all scheduler probes for this
+          (flavor group x AZ) pair. The capacity API (report-capacity) is serving stale total
+          capacity values for this group without usage data — Limes receives capacity but no
+          usage, causing silent staleness. Investigate the capacity controller logs for probe
+          errors and check scheduler availability.
+
+    # Committed Resource Usage API
+    - alert: CortexNovaCommittedResourceUsageErrors
+      expr: |
+        rate(cortex_committed_resource_usage_api_requests_total{service="cortex-nova-metrics", status_code=~"5.."}[5m]) > 0
+      for: 5m
+      labels:
+{{- if .Values.alerts.persesDashboardBaseURL }}
+        persesDashboard: "{{ .Values.alerts.persesDashboardBaseURL }}/cortex_status?var-service=cortex-nova-metrics"
+{{- end }}
+        context: committed-resource-api
+        service: cortex
+        severity: warning
+        support_group: workload-management
+        playbook: docs/support/playbook/cortex/alerts/committed-resource-api-errors
+      annotations:
+        summary: "Committed Resource usage API HTTP 5xx errors"
+        description: >
+          The committed resource usage API (Limes LIQUID integration) is returning
+          HTTP 5xx errors. This indicates internal problems fetching reservation or
+          Nova server data. Limes may receive stale or incomplete usage data.
+
+    # Committed Resource Quota API
+    - alert: CortexNovaCommittedResourceQuotaErrors
+      expr: |
+        rate(cortex_committed_resource_quota_api_requests_total{service="cortex-nova-metrics", status_code=~"5.."}[5m]) > 0
+      for: 5m
+      labels:
+{{- if .Values.alerts.persesDashboardBaseURL }}
+        persesDashboard: "{{ .Values.alerts.persesDashboardBaseURL }}/cortex_status?var-service=cortex-nova-metrics"
+{{- end }}
+        context: committed-resource-api
+        service: cortex
+        severity: warning
+        support_group: workload-management
+        playbook: docs/support/playbook/cortex/alerts/committed-resource-api-errors
+      annotations:
+        summary: "Committed Resource quota API HTTP 5xx errors"
+        description: >
+          The committed resource quota API (Limes LIQUID integration) is returning
+          HTTP 5xx errors. This indicates internal problems computing or applying
+          quota. Limes may not be able to enforce committed resource quotas.
+
+    - alert: CortexNovaHostReservationsOversubscribed
+      # Fires when the sum of running VM allocations + reservation blocks (committed +
+      # failover) exceeds the host's effective capacity for CPU or memory.
+      # This can happen due to: concurrent slot creation with stale informer cache,
+      # operator-driven VM migrations where the slot stays on the old host, or
+      # capacity changes (e.g. hardware replacement changing EffectiveCapacity).
+      # The 10m hold-off tolerates the known migration window: after a VM departs,
+      # the slot remains on the old host until the usage reconciler cleans it up.
+      # Note: `reserved` only counts Ready reservations — violations during the
+      # initial unready window (slot just created) are not captured by this alert.
+      expr: |
+        (
+          max by (compute_host, availability_zone, resource) (cortex_kvm_host_capacity_usage{type="utilized"})
+          + max by (compute_host, availability_zone, resource) (cortex_kvm_host_capacity_usage{type="reserved"})
+          + max by (compute_host, availability_zone, resource) (cortex_kvm_host_capacity_usage{type="failover"})
+          - max by (compute_host, availability_zone, resource) (cortex_kvm_host_capacity_total)
+        ) > 0
+      for: 15m
+      labels:
+{{- if .Values.alerts.persesDashboardBaseURL }}
+        persesDashboard: "{{ .Values.alerts.persesDashboardBaseURL }}/cortex_status?var-service=cortex-nova-metrics"
+{{- end }}
+        context: committed-resource-capacity
+        service: cortex
+        severity: warning
+        support_group: workload-management
+        playbook: docs/support/playbook/cortex/alerts/committed-resource-capacity
+      annotations:
+        summary: "Host {{ "{{" }} $labels.compute_host {{ "}}" }} reservation blocks exceed capacity for {{ "{{" }} $labels.resource {{ "}}" }}"
+        description: >
+          The total of running VM allocations and reservation blocks (committed resource +
+          failover) on host {{ "{{" }} $labels.compute_host {{ "}}" }} exceeds its effective
+          capacity for {{ "{{" }} $labels.resource {{ "}}" }} by {{ "{{" }} $value | humanize {{ "}}" }}.
+          This means the host is over-subscribed and committed resource or failover guarantees may not be
+          satisfied. Common causes: VM migrations with slot not yet reclaimed, outdated/stale reservations, or out of sync issues.
+          If problem remains, inspect the reservations on this host and check the CR/failover controller logs.
+
+    - alert: CortexCommittedResourceHostOversubscribed
+      expr: max by (host, az, resource) (cortex_committed_resource_host_oversubscribed) > 0
+      for: 15m
+      labels:
+{{- if .Values.alerts.persesDashboardBaseURL }}
+        persesDashboard: "{{ .Values.alerts.persesDashboardBaseURL }}/cortex_status?var-service=cortex-nova-metrics"
+{{- end }}
+        context: committed-resource-capacity
+        service: cortex
+        severity: warning
+        support_group: workload-management
+        playbook: docs/support/playbook/cortex/alerts/committed-resource-capacity
+      annotations:
+        summary: "Host {{ "{{" }} $labels.host {{ "}}" }} CR slots exceed effective capacity for {{ "{{" }} $labels.resource {{ "}}" }}"
+        description: >
+          Committed resource reservation slots on host {{ "{{" }} $labels.host {{ "}}" }} exceed
+          its effective capacity for {{ "{{" }} $labels.resource {{ "}}" }} by {{ "{{" }} $value | humanize {{ "}}" }}.
+          The oversubscription controller was unable to resolve this by evicting unallocated slots.
+          Inspect the CR reservations on this host and check the oversubscription controller logs.
+
+    - alert: CortexCommittedResourceHostOversubscriptionEvictionsHigh
+      expr: sum by (az) (increase(cortex_committed_resource_host_oversubscribed_evicted_reservations_total{service="cortex-nova-metrics"}[1h])) > 10
+      labels:
+{{- if .Values.alerts.persesDashboardBaseURL }}
+        persesDashboard: "{{ .Values.alerts.persesDashboardBaseURL }}/cortex_status?var-service=cortex-nova-metrics"
+{{- end }}
+        context: committed-resource-capacity
+        service: cortex
+        severity: warning
+        support_group: workload-management
+        playbook: docs/support/playbook/cortex/alerts/committed-resource-capacity
+      annotations:
+        summary: "High CR slot eviction rate in AZ {{ "{{" }} $labels.az {{ "}}" }}"
+        description: >
+          More than 10 committed resource reservation slots were evicted due to oversubscription
+          in AZ {{ "{{" }} $labels.az {{ "}}" }} within the last hour ({{ "{{" }} $value | humanize {{ "}}" }} evictions).
+          This indicates recurring oversubscription events — investigate capacity changes,
+          concurrent slot creation races, or VM migration patterns in this AZ.
+
+    - alert: CortexNovaFailoverReservationsMissing
+      # Fires when VMs never regained their required failover reservations over the
+      # whole lookback window. The gauge is set every reconcile cycle to the number
+      # of VMs still short of their required failover count. A new VM transiently
+      # pushes it >0, which is normal — the controller is expected to drive it back
+      # to 0 within a few cycles. min_over_time > 0 means the gauge never reached 0
+      # in the window, i.e. at least one VM stayed unprotected the entire time:
+      # e.g. no eligible hypervisors, exhausted capacity, or scheduling failures.
+      expr: max(min_over_time(cortex_failover_reconciliation_vms_missing_failover{service="cortex-nova-metrics"}[{{ .Values.alerts.thresholds.failoverMissingFor }}])) > 0
+      labels:
+{{- if .Values.alerts.persesDashboardBaseURL }}
+        persesDashboard: "{{ .Values.alerts.persesDashboardBaseURL }}/cortex_status?var-service=cortex-nova-metrics"
+{{- end }}
+        context: failover-reservations
+        service: cortex
+        severity: warning
+        support_group: workload-management
+        playbook: ""
+      annotations:
+        summary: "Failover reservations missing for VMs"
+        description: >
+          {{ "{{" }} $value | humanize {{ "}}" }} VM(s) never regained their required failover
+          reservations over the whole lookback window (the missing count never returned to zero).
+          This means those VMs have no pre-reserved capacity to fail over to and failover
+          guarantees are not satisfied. Common causes: no eligible hypervisors in the VM's
+          availability zone, exhausted capacity, or scheduling failures. Inspect the failover
+          controller logs (filter on "periodic reconciliation completed" and
+          "processed VM failover reservations") to identify the affected VMs and the reason
+          their reservations cannot be created.
+
+    - alert: CortexNovaFailoverHostCalculationStalled
+      # The failover host controller recomputes its desired reservations on a
+      # periodic calculation loop. runs_total only increments when a pass
+      # completes, so increase()==0 over a window several times the loop interval
+      # means the loop is wedged, panicking, or every pass is aborting before it
+      # completes — in all cases the failover host reservations are no longer
+      # being maintained and will silently drift from the cluster. A pod that is
+      # down is covered by CortexNovaSchedulingDown, so require the series to
+      # still be exported (the metric is present but flat). The window is 60m so
+      # a slow pass (e.g. partitioning over a large, flavor-rich fleet) does not
+      # trip the alert.
+      expr: |
+        increase(cortex_failover_host_calculation_runs_total{service="cortex-nova-metrics"}[60m]) == 0
+      for: 60m
+      labels:
+{{- if .Values.alerts.persesDashboardBaseURL }}
+        persesDashboard: "{{ .Values.alerts.persesDashboardBaseURL }}/cortex_status?var-service=cortex-nova-metrics"
+{{- end }}
+        context: failover-hosts
+        service: cortex
+        severity: warning
+        support_group: workload-management
+        playbook: ""
+      annotations:
+        summary: "Failover host calculation loop is not completing passes"
+        description: >
+          The failover host controller has not completed a calculation-loop pass in
+          the last 60 minutes. Its failover host reservations are no longer being
+          recomputed and will drift from the actual cluster state. Check the
+          failover-host-controller logs for a stuck loop or repeated aborts.
+
+    - alert: CortexNovaFailoverHostCalculationAborting
+      # Each calculation pass aborts (without touching the desired state) when the
+      # cluster snapshot is inconsistent (reason="collect"), the Nova flavor seed
+      # set cannot be gathered (reason="seeding"), or the external scheduler lookup
+      # fails (reason="pathfinding"). A sustained abort rate means
+      # no pass is producing a fresh desired state, so reservations go stale.
+      expr: rate(cortex_failover_host_calculation_aborts_total{service="cortex-nova-metrics"}[15m]) > 0
+      for: 30m
+      labels:
+{{- if .Values.alerts.persesDashboardBaseURL }}
+        persesDashboard: "{{ .Values.alerts.persesDashboardBaseURL }}/cortex_status?var-service=cortex-nova-metrics"
+{{- end }}
+        context: failover-hosts
+        service: cortex
+        severity: warning
+        support_group: workload-management
+        playbook: ""
+      annotations:
+        summary: "Failover host calculation loop keeps aborting (reason=`{{ "{{" }} $labels.reason {{ "}}" }}`)"
+        description: >
+          The failover host calculation loop has been aborting before producing a
+          desired state for over 30 minutes (reason=`{{ "{{" }} $labels.reason {{ "}}" }}`).
+          reason="collect" means the cluster snapshot was inconsistent (e.g. a VM on an
+          unknown hypervisor, or a hypervisor without an availability zone);
+          reason="seeding" means the Nova flavor catalogue could not be listed;
+          reason="pathfinding" means the external scheduler lookup failed. Failover host
+          reservations are not being refreshed while this persists.
+
+    - alert: CortexNovaFailoverHostReconcileErrors
+      # The reconciler failed to create, update or delete failover host
+      # reservations. A sustained error rate means the desired reservations
+      # computed by the loop cannot be applied to the cluster.
+      expr: rate(cortex_failover_host_reservations_errors_total{service="cortex-nova-metrics"}[15m]) > 0
+      for: 30m
+      labels:
+{{- if .Values.alerts.persesDashboardBaseURL }}
+        persesDashboard: "{{ .Values.alerts.persesDashboardBaseURL }}/cortex_status?var-service=cortex-nova-metrics"
+{{- end }}
+        context: failover-hosts
+        service: cortex
+        severity: warning
+        support_group: workload-management
+        playbook: ""
+      annotations:
+        summary: "Failover host reservations cannot be reconciled (op=`{{ "{{" }} $labels.op {{ "}}" }}`)"
+        description: >
+          The failover host reconciler has been failing to {{ "{{" }} $labels.op {{ "}}" }}
+          reservations for over 30 minutes. The desired failover host reservations computed
+          by the calculation loop are not being applied, so actual reservations drift from
+          the desired set. Check the failover-host-controller-reconcile logs and the
+          Reservation objects for the affected hosts.
+
+    - alert: CortexNovaFailoverHostSchedulerErrors
+      # The path finder asks the external scheduler, per flavor seed, which hosts
+      # would accept that flavor. A high fraction of failed requests (transport
+      # errors or non-2xx) makes every calculation pass abort, so this is the root
+      # cause behind a persistent CortexNovaFailoverHostCalculationAborting with
+      # reason="pathfinding".
+      expr: |
+        (sum(rate(cortex_failover_host_scheduler_requests_total{service="cortex-nova-metrics",status!~"2.."}[15m])))
+        / (sum(rate(cortex_failover_host_scheduler_requests_total{service="cortex-nova-metrics"}[15m]))) > 0.1
+      for: 15m
+      labels:
+{{- if .Values.alerts.persesDashboardBaseURL }}
+        persesDashboard: "{{ .Values.alerts.persesDashboardBaseURL }}/cortex_status?var-service=cortex-nova-metrics"
+{{- end }}
+        context: failover-hosts
+        service: cortex
+        severity: warning
+        support_group: workload-management
+        playbook: ""
+      annotations:
+        summary: "Failover host path finder scheduler error rate >10%"
+        description: >
+          More than 10% of the external scheduler requests issued by the failover host
+          path finder are failing (transport errors or non-2xx responses). The path finder
+          cannot determine valid evacuation targets, so failover partitions and reservations
+          cannot be recomputed. Check that the external scheduler is reachable and healthy.
+
+    - alert: CortexNovaFailoverHostEvacuationsWithoutReservation
+      # An evacuation came in whose source host matched no failover host
+      # reservation, so the request fell back to ordinary candidates instead of a
+      # pre-validated, gang-evacuable landing zone. Frequent occurrences mean the
+      # partitioning is not keeping failover headroom where failures actually
+      # happen (e.g. the source host's partition reserves nothing, or the host
+      # left its partition), so evacuations are re-solved under pressure.
+      expr: sum by (az) (increase(cortex_failover_host_evacuations_without_reservation_total{service="cortex-nova-metrics"}[15m])) > 0
+      for: 15m
+      labels:
+{{- if .Values.alerts.persesDashboardBaseURL }}
+        persesDashboard: "{{ .Values.alerts.persesDashboardBaseURL }}/cortex_status?var-service=cortex-nova-metrics"
+{{- end }}
+        context: failover-hosts
+        service: cortex
+        severity: warning
+        support_group: workload-management
+        playbook: ""
+      annotations:
+        summary: "Evacuations landing without a failover host reservation in `{{ "{{" }} $labels.az {{ "}}" }}`"
+        description: >
+          Evacuation scheduling requests in `{{ "{{" }} $labels.az {{ "}}" }}` are matching no
+          failover host reservation for their source host, so they fall back to the ordinary
+          candidate set rather than a pre-validated, gang-evacuable landing zone. This means
+          the source hosts have no reserved failover target — check whether their partition
+          reserves anything (a partition of fewer than two hosts reserves nothing) and the
+          failover host calculation loop is healthy.
+{{- end }}
