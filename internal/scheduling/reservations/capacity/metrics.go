@@ -15,7 +15,7 @@ import (
 
 var (
 	capacityLabels       = []string{"flavor_group", "az"}
-	capacityFlavorLabels = []string{"flavor_group", "az", "flavor_name"}
+	capacityFlavorLabels = []string{"flavor_group", "az", "flavor_name", "is_smallest"}
 )
 
 // Monitor provides Prometheus metrics for FlavorGroupCapacity CRDs.
@@ -39,6 +39,7 @@ type Monitor struct {
 	exclusivelyFailoverReservedGiB    *prometheus.GaugeVec
 	exclusivelyFailoverReservedSlots  *prometheus.GaugeVec
 	readyGauge                        *prometheus.GaugeVec
+	misplacedReservationsGCd          *prometheus.CounterVec
 }
 
 // NewMonitor creates a new Monitor that reads FlavorGroupCapacity CRDs.
@@ -113,7 +114,29 @@ func NewMonitor(c client.Client) Monitor {
 			Name: "cortex_committed_resource_capacity_ready",
 			Help: "1 if the FlavorGroupCapacity CRD is Ready (all scheduler probes succeeded), 0 otherwise.",
 		}, capacityLabels),
+		misplacedReservationsGCd: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "cortex_capacity_gc_misplaced_reservations_total",
+			Help: "Total number of committed-resource reservations deleted because their host is no longer in the structurally allowed set for the flavor group.",
+		}, capacityLabels),
 	}
+}
+
+// InitMisplacedReservationGCMetric registers the GC counter at zero for the given labels so the
+// metric is visible in Prometheus as soon as the GC flag is active, even when no reservations
+// are deleted in a cycle.
+func (m *Monitor) InitMisplacedReservationGCMetric(flavorGroup, az string) {
+	m.misplacedReservationsGCd.With(prometheus.Labels{
+		"flavor_group": flavorGroup,
+		"az":           az,
+	}).Add(0)
+}
+
+// RecordMisplacedReservationGCd increments the counter for GC-deleted misplaced CR reservations.
+func (m *Monitor) RecordMisplacedReservationGCd(flavorGroup, az string) {
+	m.misplacedReservationsGCd.With(prometheus.Labels{
+		"flavor_group": flavorGroup,
+		"az":           az,
+	}).Inc()
 }
 
 // Describe implements prometheus.Collector.
@@ -135,6 +158,7 @@ func (m *Monitor) Describe(ch chan<- *prometheus.Desc) {
 	m.exclusivelyFailoverReservedGiB.Describe(ch)
 	m.exclusivelyFailoverReservedSlots.Describe(ch)
 	m.readyGauge.Describe(ch)
+	m.misplacedReservationsGCd.Describe(ch)
 }
 
 // Collect implements prometheus.Collector — lists all FlavorGroupCapacity CRDs and exports gauges.
@@ -175,6 +199,7 @@ func (m *Monitor) Collect(ch chan<- prometheus.Metric) {
 			"flavor_group": crd.Spec.FlavorGroup,
 			"az":           crd.Spec.AvailabilityZone,
 			"flavor_name":  crd.Status.SmallestFlavorName,
+			"is_smallest":  "true",
 		}
 		m.committedCapacityGiB.With(groupAZLabels).Set(float64(crd.Status.CommittedCapacityBytes) / (1024 * 1024 * 1024))
 		m.committedReservations.With(groupAZLabels).Set(float64(crd.Status.CommittedCapacity))
@@ -207,10 +232,15 @@ func (m *Monitor) Collect(ch chan<- prometheus.Metric) {
 		m.readyGauge.With(groupAZLabels).Set(readyVal)
 
 		for _, f := range crd.Status.Flavors {
+			isSmallest := "false"
+			if f.FlavorName == crd.Status.SmallestFlavorName {
+				isSmallest = "true"
+			}
 			flavorLabels := prometheus.Labels{
 				"flavor_group": crd.Spec.FlavorGroup,
 				"az":           crd.Spec.AvailabilityZone,
 				"flavor_name":  f.FlavorName,
+				"is_smallest":  isSmallest,
 			}
 			m.vmSlotsEmpty.With(flavorLabels).Set(float64(f.TotalCapacityVMSlots))
 			m.vmSlotsPlaceable.With(flavorLabels).Set(float64(f.PlaceableVMs))
@@ -236,4 +266,5 @@ func (m *Monitor) Collect(ch chan<- prometheus.Metric) {
 	m.exclusivelyFailoverReservedGiB.Collect(ch)
 	m.exclusivelyFailoverReservedSlots.Collect(ch)
 	m.readyGauge.Collect(ch)
+	m.misplacedReservationsGCd.Collect(ch)
 }

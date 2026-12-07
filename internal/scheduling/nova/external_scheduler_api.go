@@ -231,7 +231,7 @@ func (httpAPI *httpAPI) NovaExternalScheduler(w http.ResponseWriter, r *http.Req
 	// for forced-destination requests.
 	if httpAPI.config.forcedDestinationEnabled() && requestData.IsForcedDestination() {
 		hosts := requestData.ForcedHosts()
-		logger.V(1).Info("forced destination request, skipping filters", "hosts", hosts)
+		logger.Info("forced destination request, skipping filters", "hosts", hosts)
 		response := api.ExternalSchedulerResponse{Hosts: hosts}
 		w.Header().Set("Content-Type", "application/json")
 		if err := json.NewEncoder(w).Encode(response); err != nil {
@@ -256,7 +256,7 @@ func (httpAPI *httpAPI) NovaExternalScheduler(w http.ResponseWriter, r *http.Req
 			c.Respond(logger, http.StatusBadRequest, err, err.Error())
 			return
 		}
-		logger.V(1).Info("inferred pipeline name", "pipeline", requestData.Pipeline)
+		logger.Info("inferred pipeline name", "pipeline", requestData.Pipeline)
 	}
 
 	intent, err := requestData.GetIntent()
@@ -324,10 +324,14 @@ func (httpAPI *httpAPI) NovaExternalScheduler(w http.ResponseWriter, r *http.Req
 		c.Respond(logger, http.StatusInternalServerError, err, fmt.Sprintf("failed to process scheduling decision: %v", err))
 		return
 	}
+	// Log the human-readable explanation of the run as a persistent record for
+	// later debugging: which filter removed which hosts and how the weighers
+	// ranked the survivors.
+	logger.Info("scheduler: pipeline finished", "explanation", scheduling.GenerateExplanation(&result, nil))
 	hosts := result.OrderedHosts
 	if httpAPI.config.NovaLimitHostsToRequest {
 		hosts = limitHostsToRequest(requestData, hosts)
-		logger.V(1).Info("limited hosts to request",
+		logger.Info("limited hosts to request",
 			"hosts", hosts, "originalHosts", result.OrderedHosts)
 	}
 	// Ensure we always return an array, never null. Nova's schema requires

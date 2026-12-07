@@ -28,6 +28,11 @@ type Config struct {
 	// PlaceablePipeline is the scheduler pipeline used for the current-state probe.
 	// This pipeline considers current VM allocations to determine remaining placement capacity.
 	PlaceablePipeline string `json:"capacityPlaceablePipeline"`
+
+	// EnableGCMisplacedReservations enables the GC pass that deletes committed-resource reservations
+	// placed on hosts no longer in the structurally allowed set for their flavor group.
+	// Defaults to false. Enable once validated in a lower environment.
+	EnableGCMisplacedReservations bool `json:"enableGCMisplacedReservations"`
 }
 
 // ApplyDefaults fills in any unset values with defaults.

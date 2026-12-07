@@ -2,7 +2,7 @@ apiVersion: v2
 name: cortex-shim
 description: A Helm chart to distribute cortex shims.
 type: application
-version: 0.1.42
-appVersion: "sha-01a68db0"
+version: 0.1.43
+appVersion: "sha-4c7bec05"
 icon: "https://example.com/icon.png"
 dependencies: []

@@ -13,6 +13,7 @@ import (
 
 	"github.com/go-logr/logr"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -98,7 +99,7 @@ func (r *CommittedResourceController) reconcilePending(ctx context.Context, logg
 		"allowRejection", cr.Spec.AllowRejection,
 	)
 	if cr.Spec.ResourceType == v1alpha1.CommittedResourceTypeCores {
-		return r.reconcileCoresHeadroom(ctx, logger, cr)
+		return r.reconcileArithmeticHeadroom(ctx, cr)
 	}
 	// If this spec generation was already rejected, don't re-apply.
 	// Without this guard the controller oscillates: apply bad spec → delete reservations →
@@ -106,6 +107,13 @@ func (r *CommittedResourceController) reconcilePending(ctx context.Context, logg
 	if isRejectedForGeneration(cr) {
 		logger.V(1).Info("spec already rejected for current generation", "generation", cr.Generation)
 		return ctrl.Result{}, nil
+	}
+	// globalArithmetic mode: skip slot creation; use arithmetic headroom check instead.
+	if r.ramCapacityMode(cr) == CapacityModeGlobalArithmetic {
+		if err := r.deleteChildReservations(ctx, cr); err != nil {
+			return ctrl.Result{}, err
+		}
+		return r.reconcileArithmeticHeadroom(ctx, cr)
 	}
 	result, applyErr := r.applyReservationState(ctx, logger, cr)
 	if applyErr != nil {
@@ -125,9 +133,36 @@ func (r *CommittedResourceController) reconcilePending(ctx context.Context, logg
 		// error would cause controller-runtime to ignore RequeueAfter and use exponential backoff.
 		return ctrl.Result{RequeueAfter: delay}, nil
 	}
-	allReady, anyFailed, readySlots, failReason, firstSlotReason, failedSlots, err := r.checkChildReservationStatus(ctx, cr, result.TotalSlots)
+	allReady, anyFailed, readySlots, allocatedMB, failReason, firstSlotReason, failedSlots, err := r.checkChildReservationStatus(ctx, cr, result.TotalSlots)
 	if err != nil {
 		return ctrl.Result{}, err
+	}
+	// Update Scheduling status to reflect current slot placement state.
+	// Only patch when ReadySlots, TotalSlots, or UsedResources actually changed to avoid a reconcile storm.
+	{
+		now := metav1.Now()
+		schedOld := cr.DeepCopy()
+		if cr.Status.Scheduling == nil {
+			cr.Status.Scheduling = &v1alpha1.SchedulingStatus{}
+		}
+		cr.Status.Scheduling.ReadySlots = int32(readySlots)        //nolint:gosec
+		cr.Status.Scheduling.TotalSlots = int32(result.TotalSlots) //nolint:gosec
+		if cr.Status.Scheduling.UsedResources == nil {
+			cr.Status.Scheduling.UsedResources = make(map[string]resource.Quantity)
+		}
+		cr.Status.Scheduling.UsedResources["memory"] = mbToQuantity(allocatedMB)
+		prev := schedOld.Status.Scheduling
+		if prev == nil ||
+			prev.ReadySlots != cr.Status.Scheduling.ReadySlots ||
+			prev.TotalSlots != cr.Status.Scheduling.TotalSlots ||
+			!equality.Semantic.DeepEqual(prev.UsedResources, cr.Status.Scheduling.UsedResources) {
+			cr.Status.Scheduling.LastReconcileAt = &now
+			cr.Status.StatusSummary = computeStatusSummary(cr.Spec, cr.Status, now.Time)
+			logger.V(1).Info("scheduling status changed, patching", "readySlots", readySlots, "totalSlots", result.TotalSlots, "allocatedMB", allocatedMB)
+			if patchErr := r.Status().Patch(ctx, cr, client.MergeFrom(schedOld)); patchErr != nil {
+				return ctrl.Result{}, patchErr
+			}
+		}
 	}
 	if anyFailed {
 		if cr.Spec.AllowRejection {
@@ -177,8 +212,6 @@ func (r *CommittedResourceController) reconcilePending(ctx context.Context, logg
 	return ctrl.Result{}, nil
 }
 
-// TODO (#790): after reservation allocation changes (#787/#790), react here with a global view:
-// resize/merge/recreate reservation slots and remap PAYG VMs onto available capacity.
 func (r *CommittedResourceController) reconcileCommitted(ctx context.Context, logger logr.Logger, cr *v1alpha1.CommittedResource) (ctrl.Result, error) {
 	logger.V(1).Info("reconciling committed resource",
 		"generation", cr.Generation,
@@ -187,13 +220,20 @@ func (r *CommittedResourceController) reconcileCommitted(ctx context.Context, lo
 		"allowRejection", cr.Spec.AllowRejection,
 	)
 	if cr.Spec.ResourceType == v1alpha1.CommittedResourceTypeCores {
-		return r.reconcileCoresHeadroom(ctx, logger, cr)
+		return r.reconcileArithmeticHeadroom(ctx, cr)
 	}
 	// If this spec generation was already rejected, maintain rollback state without re-applying.
 	// Without this guard the controller oscillates: apply bad spec → rollback →
 	// Reservation watch re-enqueues → apply bad spec again → loop.
 	if isRejectedForGeneration(cr) {
 		return r.handleRejectedGeneration(ctx, logger, cr)
+	}
+	// globalArithmetic mode: skip slot creation; use arithmetic headroom check instead.
+	if r.ramCapacityMode(cr) == CapacityModeGlobalArithmetic {
+		if err := r.deleteChildReservations(ctx, cr); err != nil {
+			return ctrl.Result{}, err
+		}
+		return r.reconcileArithmeticHeadroom(ctx, cr)
 	}
 	// Spec errors are permanent regardless of AllowRejection — a bad spec won't fix itself.
 	if _, err := FromCommittedResource(*cr); err != nil {
@@ -218,9 +258,35 @@ func (r *CommittedResourceController) reconcileCommitted(ctx context.Context, lo
 		// error would cause controller-runtime to ignore RequeueAfter and use exponential backoff.
 		return ctrl.Result{RequeueAfter: delay}, nil
 	}
-	allReady, anyFailed, readySlots, failReason, firstSlotReason, failedSlots, err := r.checkChildReservationStatus(ctx, cr, result.TotalSlots)
+	allReady, anyFailed, readySlots, allocatedMB, failReason, firstSlotReason, failedSlots, err := r.checkChildReservationStatus(ctx, cr, result.TotalSlots)
 	if err != nil {
 		return ctrl.Result{}, err
+	}
+	// Update Scheduling status to reflect current slot placement state.
+	{
+		now := metav1.Now()
+		schedOld := cr.DeepCopy()
+		if cr.Status.Scheduling == nil {
+			cr.Status.Scheduling = &v1alpha1.SchedulingStatus{}
+		}
+		cr.Status.Scheduling.ReadySlots = int32(readySlots)        //nolint:gosec
+		cr.Status.Scheduling.TotalSlots = int32(result.TotalSlots) //nolint:gosec
+		if cr.Status.Scheduling.UsedResources == nil {
+			cr.Status.Scheduling.UsedResources = make(map[string]resource.Quantity)
+		}
+		cr.Status.Scheduling.UsedResources["memory"] = mbToQuantity(allocatedMB)
+		prev := schedOld.Status.Scheduling
+		if prev == nil ||
+			prev.ReadySlots != cr.Status.Scheduling.ReadySlots ||
+			prev.TotalSlots != cr.Status.Scheduling.TotalSlots ||
+			!equality.Semantic.DeepEqual(prev.UsedResources, cr.Status.Scheduling.UsedResources) {
+			cr.Status.Scheduling.LastReconcileAt = &now
+			cr.Status.StatusSummary = computeStatusSummary(cr.Spec, cr.Status, now.Time)
+			logger.V(1).Info("scheduling status changed, patching", "readySlots", readySlots, "totalSlots", result.TotalSlots, "allocatedMB", allocatedMB)
+			if patchErr := r.Status().Patch(ctx, cr, client.MergeFrom(schedOld)); patchErr != nil {
+				return ctrl.Result{}, patchErr
+			}
+		}
 	}
 	if anyFailed {
 		if cr.Spec.AllowRejection {
@@ -264,6 +330,49 @@ func (r *CommittedResourceController) reconcileCommitted(ctx context.Context, lo
 		)
 		return ctrl.Result{RequeueAfter: 1 * time.Second}, nil
 	}
+	// run allocation improvement pass on the confirmed CR's slot set
+	if r.VMSource != nil && r.Conf.AllocationImprovementInterval.Duration > 0 {
+		interval := r.Conf.AllocationImprovementInterval.Duration
+		if latest.Status.LastAllocationImprovementAt != nil {
+			if elapsed := time.Since(latest.Status.LastAllocationImprovementAt.Time); elapsed < interval {
+				remaining := interval - elapsed
+				logger.V(2).Info("allocation improvement pass skipped (cooldown)", "remaining", remaining)
+				return ctrl.Result{RequeueAfter: remaining}, nil
+			}
+		}
+		now := metav1.Now()
+		old := latest.DeepCopy()
+		latest.Status.LastAllocationImprovementAt = &now
+		if patchErr := r.Status().Patch(ctx, &latest, client.MergeFrom(old)); patchErr != nil {
+			logger.Error(patchErr, "failed to patch LastAllocationImprovementAt")
+		}
+		totalAllocMB, improveErr := improveSlotAllocations(ctx, &latest, r.Client, r.Scheme, r.VMSource, logger)
+		if improveErr != nil {
+			// Non-fatal: improvement pass failure should not prevent the CR from staying Accepted.
+			logger.Error(improveErr, "allocation improvement pass failed")
+		}
+		// Update UsedResources with total allocated memory from the improvement pass.
+		if improveErr == nil {
+			{
+				schedOld := latest.DeepCopy()
+				if latest.Status.Scheduling == nil {
+					latest.Status.Scheduling = &v1alpha1.SchedulingStatus{}
+				}
+				if latest.Status.Scheduling.UsedResources == nil {
+					latest.Status.Scheduling.UsedResources = make(map[string]resource.Quantity)
+				}
+				newQ := mbToQuantity(totalAllocMB)
+				if prev, ok := latest.Status.Scheduling.UsedResources["memory"]; !ok || !prev.Equal(newQ) {
+					latest.Status.Scheduling.UsedResources["memory"] = newQ
+					latest.Status.StatusSummary = computeStatusSummary(latest.Spec, latest.Status, time.Now())
+					logger.V(1).Info("scheduling usedResources changed after improvement pass, patching", "allocatedMB", totalAllocMB)
+					if patchErr := r.Status().Patch(ctx, &latest, client.MergeFrom(schedOld)); patchErr != nil {
+						logger.Error(patchErr, "failed to patch UsedResources in scheduling status")
+					}
+				}
+			}
+		}
+	}
 	return ctrl.Result{}, nil
 }
 
@@ -272,6 +381,12 @@ func (r *CommittedResourceController) reconcileCommitted(ctx context.Context, lo
 // spec and checks child slots. On success, calls setAccepted. On failure or if slots are
 // not yet ready, requeues. If specs differ, the rejection is genuine: maintains rollback state.
 func (r *CommittedResourceController) handleRejectedGeneration(ctx context.Context, logger logr.Logger, cr *v1alpha1.CommittedResource) (ctrl.Result, error) {
+	// globalArithmetic mode: slot-based recovery and rollback are not applicable.
+	// The CR stays rejected for the current generation; a new generation triggers re-evaluation.
+	if r.ramCapacityMode(cr) == CapacityModeGlobalArithmetic {
+		logger.V(1).Info("spec already rejected for current generation (globalArithmetic)", "generation", cr.Generation)
+		return ctrl.Result{}, nil
+	}
 	// Recovery: if the current spec matches the accepted spec, the rejection was
 	// spurious (e.g. transient host failure). Check if slots have since recovered.
 	// Only safe when specs match — if they differ, the rejection was genuine (bad new spec)
@@ -281,7 +396,7 @@ func (r *CommittedResourceController) handleRejectedGeneration(ctx context.Conte
 		if applyErr != nil {
 			logger.V(1).Info("spurious-rejection recovery: apply failed, will retry", "err", applyErr)
 		} else {
-			allReady, anyFailed, _, _, _, _, checkErr := r.checkChildReservationStatus(ctx, cr, result.TotalSlots)
+			allReady, anyFailed, _, _, _, _, _, checkErr := r.checkChildReservationStatus(ctx, cr, result.TotalSlots)
 			if checkErr == nil && allReady && !anyFailed {
 				logger.Info("recovered from spurious rejection: all slots ready", "generation", cr.Generation)
 				initialGen := cr.Generation
@@ -314,16 +429,20 @@ func (r *CommittedResourceController) handleRejectedGeneration(ctx context.Conte
 	return ctrl.Result{}, r.rollbackToAccepted(ctx, logger, cr)
 }
 
-// reconcileCoresHeadroom handles acceptance of CPU core commitments.
-// No Reservation CRDs are created; instead it reads the flavor group's total CPU capacity
-// from the FlavorGroupCapacity CRD and sums already-accepted CPU CRs for the same
-// (flavorGroup, AZ) to check whether sufficient headroom exists.
-// TODO (#789) unify with main reservation path once resource type abstraction is in place
-func (r *CommittedResourceController) reconcileCoresHeadroom(ctx context.Context, logger logr.Logger, cr *v1alpha1.CommittedResource) (ctrl.Result, error) {
+// reconcileArithmeticHeadroom handles acceptance of commitments using arithmetic headroom checks.
+// No Reservation CRDs are created; instead it reads the flavor group's total capacity
+// for the resource type from the FlavorGroupCapacity CRD and sums already-accepted CRs
+// for the same (flavorGroup, AZ) to check whether sufficient headroom exists.
+// Used for Cores and for RAM with globalArithmetic capacity mode.
+func (r *CommittedResourceController) reconcileArithmeticHeadroom(ctx context.Context, cr *v1alpha1.CommittedResource) (ctrl.Result, error) {
+	logger := LoggerFromContext(ctx)
 	if isRejectedForGeneration(cr) {
 		logger.V(1).Info("spec already rejected for current generation", "generation", cr.Generation)
 		return ctrl.Result{}, nil
 	}
+
+	resourceType := cr.Spec.ResourceType
+	capacityKey := string(resourceType)
 
 	// Find the FlavorGroupCapacity CRD for this (flavorGroup, AZ).
 	var capacityList v1alpha1.FlavorGroupCapacityList
@@ -350,7 +469,7 @@ func (r *CommittedResourceController) reconcileCoresHeadroom(ctx context.Context
 		return ctrl.Result{RequeueAfter: delay}, r.setNotReadyRetry(ctx, cr, "waiting for capacity data")
 	}
 
-	totalCoresQty, ok := fgCap.Status.TotalCapacity[string(v1alpha1.CommittedResourceTypeCores)]
+	totalQty, ok := fgCap.Status.TotalCapacity[capacityKey]
 	if !ok {
 		// Key absent means the capacity controller hasn't successfully probed yet.
 		// Same short/long delay split as above.
@@ -358,13 +477,13 @@ func (r *CommittedResourceController) reconcileCoresHeadroom(ctx context.Context
 		if cr.Spec.AllowRejection {
 			delay = 1 * time.Second
 		}
-		logger.V(1).Info("CPU capacity not yet populated in FlavorGroupCapacity CRD, will retry", "requeueAfter", delay)
-		return ctrl.Result{RequeueAfter: delay}, r.setNotReadyRetry(ctx, cr, "waiting for CPU capacity data")
+		logger.V(1).Info("resource capacity not yet populated in FlavorGroupCapacity CRD, will retry", "resourceType", resourceType, "requeueAfter", delay)
+		return ctrl.Result{RequeueAfter: delay}, r.setNotReadyRetry(ctx, cr, fmt.Sprintf("waiting for %s capacity data", capacityKey))
 	}
 	// Key present (even if zero): the capacity controller has run and this is the actual capacity.
-	totalCores := totalCoresQty.Value()
+	total := totalQty.Value()
 
-	// Sum cores already accepted for this (flavorGroup, AZ), excluding this CR.
+	// Sum capacity already accepted for this (flavorGroup, AZ), excluding this CR.
 	var alreadyCommitted int64
 	var crList v1alpha1.CommittedResourceList
 	if err := r.List(ctx, &crList); err != nil {
@@ -374,7 +493,7 @@ func (r *CommittedResourceController) reconcileCoresHeadroom(ctx context.Context
 		if other.Spec.CommitmentUUID == cr.Spec.CommitmentUUID {
 			continue
 		}
-		if other.Spec.ResourceType != v1alpha1.CommittedResourceTypeCores {
+		if other.Spec.ResourceType != resourceType {
 			continue
 		}
 		if other.Spec.FlavorGroupName != cr.Spec.FlavorGroupName || other.Spec.AvailabilityZone != cr.Spec.AvailabilityZone {
@@ -389,27 +508,28 @@ func (r *CommittedResourceController) reconcileCoresHeadroom(ctx context.Context
 		alreadyCommitted += other.Status.AcceptedSpec.Amount.Value()
 	}
 
-	requestedCores := cr.Spec.Amount.Value()
-	headroom := totalCores - alreadyCommitted
-	logger.V(1).Info("cores headroom check",
-		"total", totalCores,
+	requested := cr.Spec.Amount.Value()
+	headroom := total - alreadyCommitted
+	logger.V(1).Info("headroom check",
+		"resourceType", resourceType,
+		"total", total,
 		"committed", alreadyCommitted,
-		"requested", requestedCores,
+		"requested", requested,
 		"headroom", headroom,
 	)
 
-	if headroom < requestedCores {
-		reason := fmt.Sprintf("insufficient CPU cores: %d available, %d requested", headroom, requestedCores)
+	if headroom < requested {
+		reason := fmt.Sprintf("insufficient %s capacity: %d available, %d requested", capacityKey, headroom, requested)
 		if cr.Spec.AllowRejection {
-			logger.Info("cores commitment rejected", "reason", reason)
+			logger.Info("commitment rejected", "reason", reason)
 			return ctrl.Result{}, r.setNotReady(ctx, cr, v1alpha1.CommittedResourceReasonRejected, reason)
 		}
 		delay := r.retryDelay(cr)
-		logger.Info("cores headroom insufficient, will retry", "reason", reason, "requeueAfter", delay)
+		logger.Info("headroom insufficient, will retry", "reason", reason, "requeueAfter", delay)
 		return ctrl.Result{RequeueAfter: delay}, r.setNotReadyRetry(ctx, cr, reason)
 	}
 
-	logger.Info("cores commitment accepted", "generation", cr.Generation, "cores", requestedCores)
+	logger.Info("commitment accepted", "generation", cr.Generation, "resourceType", resourceType, "amount", requested)
 	initialGen := cr.Generation
 	if err := r.setAccepted(ctx, cr); err != nil {
 		return ctrl.Result{}, err
@@ -427,6 +547,17 @@ func (r *CommittedResourceController) reconcileCoresHeadroom(ctx context.Context
 		return ctrl.Result{RequeueAfter: 1 * time.Second}, nil
 	}
 	return ctrl.Result{}, nil
+}
+
+// ramCapacityMode returns the capacity mode configured for the RAM resource of the given
+// CR's flavor group. Returns CapacityModeGlobalArithmetic only when explicitly configured;
+// all other values (including empty string) return CapacityModeReservationSlots.
+func (r *CommittedResourceController) ramCapacityMode(cr *v1alpha1.CommittedResource) string {
+	cfg := ResourceConfigForGroup(r.Conf.FlavorGroupResourceConfig, cr.Spec.FlavorGroupName)
+	if cfg.RAM.CapacityMode == CapacityModeGlobalArithmetic {
+		return CapacityModeGlobalArithmetic
+	}
+	return CapacityModeReservationSlots
 }
 
 func (r *CommittedResourceController) applyReservationState(ctx context.Context, logger logr.Logger, cr *v1alpha1.CommittedResource) (*ApplyResult, error) {
@@ -473,18 +604,18 @@ func (r *CommittedResourceController) applyReservationState(ctx context.Context,
 // failedSlots lists the names of all failing reservation slots for log context.
 // TODO (#789) the CRC reconciler (#779) gates AwaitingScheduling→Accepted on
 // cond.ObservedGeneration == res.Generation; ensure this check stays consistent with that gate.
-func (r *CommittedResourceController) checkChildReservationStatus(ctx context.Context, cr *v1alpha1.CommittedResource, expectedSlots int) (allReady, anyFailed bool, readySlots int, failReason, firstFailMessage string, failedSlots []string, err error) {
+func (r *CommittedResourceController) checkChildReservationStatus(ctx context.Context, cr *v1alpha1.CommittedResource, expectedSlots int) (allReady, anyFailed bool, readySlots int, allocatedMB uint64, failReason, firstFailMessage string, failedSlots []string, err error) {
 	var list v1alpha1.ReservationList
 	if err := r.List(ctx, &list,
 		client.MatchingLabels{v1alpha1.LabelReservationType: v1alpha1.ReservationTypeLabelCommittedResource},
 		client.MatchingFields{idxReservationByCommitmentUUID: cr.Spec.CommitmentUUID},
 	); err != nil {
-		return false, false, 0, "", "", nil, fmt.Errorf("failed to list reservations: %w", err)
+		return false, false, 0, 0, "", "", nil, fmt.Errorf("failed to list reservations: %w", err)
 	}
 
 	// Cache hasn't caught up yet; Reservation watch will re-enqueue.
 	if len(list.Items) < expectedSlots {
-		return false, false, 0, "", "", nil, nil
+		return false, false, 0, 0, "", "", nil, nil
 	}
 
 	// Single pass: count ready slots and detect failures for the current generation.
@@ -506,7 +637,7 @@ func (r *CommittedResourceController) checkChildReservationStatus(ctx context.Co
 			"condObsGen", condObsGen,
 			"genMatch", condObsGen == res.Generation,
 		)
-		if cond == nil || cond.ObservedGeneration != res.Generation {
+		if cond == nil || cond.ObservedGeneration < res.Generation {
 			// Reservation controller hasn't processed the current generation yet.
 			// The Reservation watch in SetupWithManager re-enqueues this CR when the
 			// reservation status changes; the RequeueAfter is the fallback.
@@ -527,12 +658,19 @@ func (r *CommittedResourceController) checkChildReservationStatus(ctx context.Co
 		} else {
 			readySlots++
 		}
+		if crr := res.Status.CommittedResourceReservation; crr != nil {
+			for _, alloc := range crr.Allocation {
+				if q, ok := alloc.Resources["memory"]; ok {
+					allocatedMB += uint64(q.Value()) / (1024 * 1024) //nolint:gosec
+				}
+			}
+		}
 	}
 	if anyFailed {
 		failReason = fmt.Sprintf("insufficient capacity: %d/%d reservation slots could be placed", readySlots, expectedSlots)
-		return false, true, readySlots, failReason, firstFailMessage, failedSlots, nil
+		return false, true, readySlots, allocatedMB, failReason, firstFailMessage, failedSlots, nil
 	}
-	return allReady, false, readySlots, "", "", nil, nil
+	return allReady, false, readySlots, allocatedMB, "", "", nil, nil
 }
 
 func (r *CommittedResourceController) setAccepted(ctx context.Context, cr *v1alpha1.CommittedResource) error {

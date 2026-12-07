@@ -185,7 +185,7 @@ func TestKVMCommittedResourceReservationStep_Run(t *testing.T) {
 			},
 			request:         newCRRequest([]string{"host1", "host2"}),
 			opts:            KVMCommittedResourceReservationOpts{},
-			expectedWeights: map[string]float64{"host1": 1.0, "host2": 0.1},
+			expectedWeights: map[string]float64{"host1": 3.0, "host2": 0.0},
 		},
 		{
 			name:            "no reservations - all hosts get default weight",

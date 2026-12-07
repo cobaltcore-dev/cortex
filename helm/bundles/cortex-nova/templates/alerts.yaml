@@ -219,7 +219,7 @@ spec:
           time the service will have a less recent view of the datacenter.
 
     - alert: CortexNovaSyncObjectsDroppedToZero
-      expr: cortex_sync_objects{service="cortex-nova-metrics", datasource!="openstack_migrations"} == 0 and (cortex_sync_objects{service="cortex-nova-metrics", datasource!="openstack_migrations"} offset 1h > 0)
+      expr: cortex_sync_objects{service="cortex-nova-metrics", datasource!="openstack_migrations"} == 0 and (max_over_time(cortex_sync_objects{service="cortex-nova-metrics", datasource!="openstack_migrations"}[1w]) > 0)
       for: 60m
       labels:
 {{- if .Values.alerts.persesDashboardBaseURL }}
@@ -722,7 +722,7 @@ spec:
     - alert: CortexNovaCommittedResourceCapacityDroppedToZero
       expr: |
         (cortex_committed_resource_reported_capacity{service="cortex-nova-metrics"} == 0)
-        and on(resource, az, unit_size) (cortex_committed_resource_reported_capacity{service="cortex-nova-metrics"} offset 30m > 0)
+        and on(resource, az, unit_size) (max_over_time(cortex_committed_resource_reported_capacity{service="cortex-nova-metrics"}[1w]) > 0)
       for: 5m
       labels:
 {{- if .Values.alerts.persesDashboardBaseURL }}
@@ -740,6 +740,48 @@ spec:
           availability zone {{ "{{" }} $labels.az {{ "}}" }} has dropped from a positive value to zero.
           This may mean hypervisors in that AZ are fully utilized for the corresponding
           flavor group and no further committed resources can be placed there.
+
+    - alert: CortexNovaFlavorBecameUnplaceable
+      expr: |
+        cortex_committed_resource_capacity_vm_slots_empty_datacenter{service="cortex-nova-metrics"} == 0
+        and on(flavor_group, az, flavor_name)
+        (max_over_time(cortex_committed_resource_capacity_vm_slots_empty_datacenter{service="cortex-nova-metrics"}[1w]) > 0)
+      for: 5m
+      labels:
+{{- if .Values.alerts.persesDashboardBaseURL }}
+        persesDashboard: "{{ .Values.alerts.persesDashboardBaseURL }}/cortex_status?var-service=cortex-nova-metrics"
+{{- end }}
+        context: committed-resource-capacity
+        service: cortex
+        severity: warning
+        support_group: workload-management
+        playbook: docs/support/playbook/cortex/alerts/committed-resource-capacity
+      annotations:
+        summary: "Nova flavor {{ "{{" }} $labels.flavor_name {{ "}}" }} in group {{ "{{" }} $labels.flavor_group {{ "}}" }} AZ {{ "{{" }} $labels.az {{ "}}" }} became unplaceable"
+        description: >
+          The flavor had placeable slots within the last week but now reports 0 slots on an empty datacenter.
+          This indicates a broken flavor configuration.
+
+    - alert: CortexNovaFlavorGroupSmallestFlavorBroken
+      expr: |
+        cortex_committed_resource_capacity_vm_slots_empty_datacenter{is_smallest="true", service="cortex-nova-metrics"} == 0
+        and on(flavor_group, az)
+        (max_over_time(cortex_committed_resource_capacity_vm_slots_empty_datacenter{is_smallest="true", service="cortex-nova-metrics"}[1w]) > 0)
+      for: 5m
+      labels:
+{{- if .Values.alerts.persesDashboardBaseURL }}
+        persesDashboard: "{{ .Values.alerts.persesDashboardBaseURL }}/cortex_status?var-service=cortex-nova-metrics"
+{{- end }}
+        context: committed-resource-capacity
+        service: cortex
+        severity: warning
+        support_group: workload-management
+        playbook: docs/support/playbook/cortex/alerts/committed-resource-capacity
+      annotations:
+        summary: "Nova flavor group {{ "{{" }} $labels.flavor_group {{ "}}" }} in AZ {{ "{{" }} $labels.az {{ "}}" }} smallest flavor became unplaceable"
+        description: >
+          The smallest flavor of this group had placeable slots within the last week but now reports 0 slots on an empty datacenter.
+          This indicates broken capacity for the entire flavor group.
 
     - alert: CortexNovaCommittedResourceCapacityNotReady
       expr: |

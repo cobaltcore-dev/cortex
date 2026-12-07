@@ -655,9 +655,13 @@ func main() {
 		}
 
 		crControllerConf := commitmentsConfig.CommittedResourceController
+		crControllerConf.FlavorGroupResourceConfig = commitmentsConfig.API.FlavorGroupResourceConfig
 
 		crControllerMonitor := commitments.NewCRControllerMonitor(multiclusterClient)
 		metrics.Registry.MustRegister(&crControllerMonitor)
+
+		allocationRatioMonitor := commitments.NewAllocationRatioMonitor(multiclusterClient)
+		metrics.Registry.MustRegister(&allocationRatioMonitor)
 
 		if err := (&commitments.CommittedResourceController{
 			Client:   multiclusterClient,
@@ -876,7 +880,7 @@ func main() {
 			setupLog.Error(err, "failed to register capacity monitor metrics, continuing without metrics")
 		}
 
-		if err := capacity.NewController(multiclusterClient, capacityConfig, commitmentsVMSource, novaScheduler).
+		if err := capacity.NewController(multiclusterClient, capacityConfig, commitmentsVMSource, novaScheduler, &capacityMonitor).
 			SetupWithManager(mgr, multiclusterClient); err != nil {
 			setupLog.Error(err, "unable to create controller", "controller", "capacity")
 			os.Exit(1)
