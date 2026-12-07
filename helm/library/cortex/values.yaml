@@ -109,6 +109,15 @@ conf:
   schedulingDomain: cortex
   # Used to differentiate different cortex deployments in the same cluster (e.g. leader election ID)
   leaderElectionID: cortex-unknown
+  # Owner hierarchies declare the owner-reference relationships between resource
+  # kinds that the code relies on. Kubernetes garbage collection requires an
+  # owner and its dependent to live in the same cluster, so the multicluster
+  # client validates at startup that every dependent and its owners route to the
+  # same home/remote apiservers. These describe the code's ownership contracts,
+  # not a specific apiserver layout, so they should not need overriding when
+  # remotes are added — only apiservers routing is overridden, and this block
+  # keeps those overrides honest. Formatted as "<group>/<version>/<Kind>".
+  ownerHierarchies: []
   # User-Agent sent with all outgoing HTTP requests, identifying this cortex
   # deployment to the services it talks to. When unset, it defaults to the
   # release name and chart appVersion (e.g. component "cortex-nova",

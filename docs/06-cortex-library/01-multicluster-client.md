@@ -83,6 +83,32 @@ defaults in the bundle `values.yaml` files under `helm/`.
 > is meant for apiservers whose CA rotates frequently and does not chain to a stable root; it is mutually
 > exclusive with `caCert`. Prefer a pinned `caCert` wherever the CA is stable.
 
+## Keeping owner references single-cluster
+
+Some kinds own others through Kubernetes owner references — for example, the committed-resource
+controller creates `Reservation` slots owned by their `CommittedResource`. Kubernetes garbage collection
+does not follow owner references across clusters, so an owner and its dependent **must** live in the same
+cluster; routing them apart would silently leak the dependents.
+
+To stop that from happening by accident, the ownership contracts the code relies on are declared by hand
+under `ownerHierarchies`, independent of any particular apiserver layout:
+
+```yaml
+ownerHierarchies:
+  - gvk: cortex.cloud/v1alpha1/Reservation
+    ownedBy:
+      - cortex.cloud/v1alpha1/CommittedResource
+```
+
+On startup the multicluster client validates every entry against the resolved `apiservers` routing: a
+dependent and all of its owners must route to exactly the same home/remote apiservers (same hosts, same
+labels), and a configured list kind must route like its object kind. If they diverge — say a remote
+override moves `CommittedResource` to an AZ but leaves `Reservation` at home — the client refuses to
+start instead of letting garbage collection break later.
+
+Because these hierarchies describe the code, not the deployment, they stay fixed as remotes are added.
+You only ever override `apiservers`, and this block keeps those overrides honest.
+
 ## How trust is established
 
 The home controllers act on remote clusters using their *own* service-account identity — there is no
