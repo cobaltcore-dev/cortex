@@ -5,6 +5,7 @@ package lib
 
 import (
 	"context"
+	"maps"
 	"math"
 	"slices"
 	"testing"
@@ -473,6 +474,49 @@ func TestPipeline_MaxCandidates(t *testing.T) {
 						t.Errorf("AggregatedOutWeights contains trimmed host %s", host)
 					}
 				}
+			}
+		})
+	}
+}
+
+func TestFilterRemovals(t *testing.T) {
+	filterNames := map[string]struct{}{"filter-a": {}, "filter-b": {}}
+	tests := []struct {
+		name        string
+		hostsIn     []string
+		stepResults []StepResult
+		want        map[string][]string
+	}{
+		{
+			name:        "no filters remove anything",
+			hostsIn:     []string{"host1", "host2"},
+			stepResults: []StepResult{{StepName: "filter-a", Activations: map[string]float64{"host1": 0, "host2": 0}}},
+			want:        map[string][]string{},
+		},
+		{
+			name:    "filters remove distinct hosts and weigher drops nothing",
+			hostsIn: []string{"host1", "host2", "host3", "host4"},
+			stepResults: []StepResult{
+				{StepName: "filter-a", Activations: map[string]float64{"host1": 0, "host2": 0, "host3": 0}}, // drops host4
+				{StepName: "filter-b", Activations: map[string]float64{"host1": 0, "host3": 0}},             // drops host2
+				{StepName: "weigher-x", Activations: map[string]float64{"host1": 1, "host3": 1}},            // not a filter
+			},
+			want: map[string][]string{"filter-a": {"host4"}, "filter-b": {"host2"}},
+		},
+		{
+			name:    "single filter removes multiple hosts, result is sorted",
+			hostsIn: []string{"host1", "host2", "host3"},
+			stepResults: []StepResult{
+				{StepName: "filter-a", Activations: map[string]float64{"host2": 0}}, // drops host1, host3
+			},
+			want: map[string][]string{"filter-a": {"host1", "host3"}},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := filterRemovals(tt.hostsIn, tt.stepResults, filterNames)
+			if !maps.EqualFunc(got, tt.want, slices.Equal) {
+				t.Errorf("filterRemovals() = %v, want %v", got, tt.want)
 			}
 		})
 	}
