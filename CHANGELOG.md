@@ -1,5 +1,46 @@
 # Changelog
 
+## cortex 0.9.5
+
+**Release PR:** [#1579](https://github.com/cobaltcore-dev/cortex/pull/1579)
+
+### Features
+
+- **Add pipeline result log** ([#1578](https://github.com/cobaltcore-dev/cortex/pull/1578))
+  Scheduling pipeline steps now emit a structured result log entry, improving decision observability.
+
+- **GC CR reservation slots on hosts no longer in flavor group allowed set** ([#1568](https://github.com/cobaltcore-dev/cortex/pull/1568))
+  A new garbage-collection pass removes stale committed-resource reservation slots for hosts that have been evicted from a flavor group's allowed set.
+
+- **Add allocation improvement reconcile pass to compensate for high VM churn** ([#1569](https://github.com/cobaltcore-dev/cortex/pull/1569))
+  A new reconcile pass detects and corrects allocation drift caused by high VM migration rates.
+
+- **Add `capacityMode` config field for RAM commitment capacity checking** ([#1566](https://github.com/cobaltcore-dev/cortex/pull/1566))
+  New optional `capacityMode` field in `values.yaml` controls how RAM capacity headroom is evaluated when validating committed-resource commitments.
+
+### Bug Fixes
+
+- **Detect broken flavor groups due to broken flavor configurations** ([#1573](https://github.com/cobaltcore-dev/cortex/pull/1573))
+  Alert rules now correctly identify and report flavor groups that become non-functional due to invalid individual flavor configurations.
+
+- **Boost committed-resource reservation weigher** ([#1567](https://github.com/cobaltcore-dev/cortex/pull/1567))
+  Adjusted default weigher scores for committed-resource reservations to improve placement quality under CR-heavy workloads.
+
+### Dependency Updates
+
+- Updated PostgreSQL to v18.7
+- Dependency bumps: `go-bits`, `go.xyrillian.de/gg`, `kube-prometheus-stack`, `k8s.io/*`
+
+### Helm Chart Versions
+
+| Chart | Version |
+|---|---|
+| cortex | 0.9.5 |
+| cortex-postgres | 0.6.37 |
+| cortex-shim | 0.1.43 |
+| bundles | 0.0.119 |
+| cortex-placement-shim | 0.1.43 |
+
 ## cortex 0.9.4
 
 ### Bug Fixes
