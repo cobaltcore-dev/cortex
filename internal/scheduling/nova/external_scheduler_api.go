@@ -274,14 +274,11 @@ func (httpAPI *httpAPI) NovaExternalScheduler(w http.ResponseWriter, r *http.Req
 	// Translate the Nova wire request into the typed pipeline request.
 	schedReq := ToSchedulerRequest(requestData, intent, requestData.Pipeline)
 
-	// Decide the VM's region/AZ once, up front, and write them onto the request.
-	// Placement (the AZ filter) and VM-resource creation then share one decided
-	// location instead of inferring it from the winning host — which also lets a
-	// placement that finds no host still carry a location. The resolver no-ops
-	// for requests cortex doesn't own (non-KVM, non-Nova intents). A failure is
-	// non-fatal: placement continues with the request's original location, and
-	// VM creation (if enabled and mandatory) still fails downstream if it needs
-	// one.
+	// Settle the VM's region/AZ up front and write them onto the request, so the
+	// AZ filter and VM creation share one decided location instead of inferring
+	// it from the winning host. Non-fatal: on failure we proceed with the
+	// request's original location (mandatory VM creation still fails later if it
+	// needs one).
 	if err := httpAPI.azResolver.Resolve(ctx, &schedReq); err != nil {
 		logger.Error(err, "failed to resolve region/availability zone, continuing with request as-is")
 	}

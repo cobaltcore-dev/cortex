@@ -67,10 +67,7 @@ func (r *azResolver) Resolve(ctx context.Context, req *compute.PlacementRequest)
 // resolve computes the (region, az) for an instance following the precedence
 // documented on AZResolver.Resolve.
 func (r *azResolver) resolve(ctx context.Context, instanceUUID, requestedAZ string) (region, az string, err error) {
-	// An already-placed VM carries its region/az on the CRD, where they are
-	// immutable. Reuse them so retries (and later intents) stay in the VM's
-	// original zone, regardless of what the request carries or whether the zone
-	// set has since changed.
+	// An already-placed VM's region/az are immutable on the CRD; reuse them.
 	if instanceUUID != "" {
 		existing := &vmv1alpha1.VirtualMachine{}
 		switch err := r.Get(ctx, client.ObjectKey{Name: instanceUUID}, existing); {
@@ -90,9 +87,8 @@ func (r *azResolver) resolve(ctx context.Context, instanceUUID, requestedAZ stri
 		return "", "", fmt.Errorf("failed to list hypervisors: %w", err)
 	}
 
-	// Collect the region of each zone. A zone without a region label cannot be
-	// resolved and is skipped; the last region seen for a zone wins, which is
-	// stable because a deployment is single-region.
+	// Map each zone to its region from the topology labels. Zones without a
+	// region label are skipped.
 	regionByAZ := make(map[string]string)
 	for _, hv := range hvs.Items {
 		zone := hv.Labels[corev1.LabelTopologyZone]
@@ -103,7 +99,7 @@ func (r *azResolver) resolve(ctx context.Context, instanceUUID, requestedAZ stri
 		regionByAZ[zone] = reg
 	}
 
-	// A zone requested by Nova is honored as-is; we only need its region.
+	// A requested zone is honored as-is; we only resolve its region.
 	if requestedAZ != "" {
 		reg, ok := regionByAZ[requestedAZ]
 		if !ok {
@@ -116,10 +112,8 @@ func (r *azResolver) resolve(ctx context.Context, instanceUUID, requestedAZ stri
 		return "", "", errNoAvailabilityZones
 	}
 
-	// Pick deterministically, seeded by the instance UUID: the sorted zone list
-	// gives a stable ordering, and the UUID hash selects an index into it. The
-	// same VM therefore always resolves to the same zone (retries are stable),
-	// while distinct UUIDs distribute evenly across the zones.
+	// Index a sorted zone list by the UUID hash — stable per VM,
+	// uniform across VMs.
 	azs := make([]string, 0, len(regionByAZ))
 	for zone := range regionByAZ {
 		azs = append(azs, zone)
