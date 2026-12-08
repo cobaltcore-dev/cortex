@@ -72,12 +72,18 @@ func (k *KVMHostCapacityKPI) Collect(ch chan<- prometheus.Metric) {
 	}
 
 	// Only Ready Nova reservations count toward the KPI's reserved/failover views, matching
-	// the capacity the scheduler actually blocks.
+	// the capacity the scheduler actually blocks. Failover-host reservations are skipped: the
+	// capacity filter hands their whole-host capacity to new placements (filter_failover_host
+	// keeps hosts off instead), so they neither reduce available nor show up as failover here.
 	reservations := make([]v1alpha1.Reservation, 0, len(unfilteredReservations.Items))
 	for _, reservation := range unfilteredReservations.Items {
-		if reservation.Spec.SchedulingDomain == v1alpha1.SchedulingDomainNova && reservation.IsReady() {
-			reservations = append(reservations, reservation)
+		isFailoverHost := reservation.Spec.Type == v1alpha1.ReservationTypeFailoverHost
+		isComputeDomain := reservation.Spec.SchedulingDomain == v1alpha1.SchedulingDomainNova
+		isReady := reservation.IsReady()
+		if !isComputeDomain || !isReady || isFailoverHost {
+			continue
 		}
+		reservations = append(reservations, reservation)
 	}
 
 	for _, hypervisor := range hypervisors {
@@ -108,7 +114,7 @@ func (k *KVMHostCapacityKPI) Collect(ch chan<- prometheus.Metric) {
 		ch <- prometheus.MustNewConstMetric(k.capacityPerHost, prometheus.GaugeValue, cpuReserved.AsApproximateFloat64(), append(labels, "cpu", "reserved")...)
 		ch <- prometheus.MustNewConstMetric(k.capacityPerHost, prometheus.GaugeValue, ramReserved.AsApproximateFloat64(), append(labels, "ram", "reserved")...)
 
-		failover := rep.ReservedTotal(v1alpha1.ReservationTypeFailover, v1alpha1.ReservationTypeFailoverHost)
+		failover := rep.ReservedTotal(v1alpha1.ReservationTypeFailover)
 		cpuFailover := failover[hv1.ResourceCPU]
 		ramFailover := failover[hv1.ResourceMemory]
 		ch <- prometheus.MustNewConstMetric(k.capacityPerHost, prometheus.GaugeValue, cpuFailover.AsApproximateFloat64(), append(labels, "cpu", "failover")...)

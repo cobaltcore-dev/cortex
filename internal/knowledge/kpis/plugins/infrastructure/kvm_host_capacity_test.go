@@ -736,6 +736,65 @@ func TestKVMResourceCapacityKPI_Collect(t *testing.T) {
 			},
 		},
 		{
+			name: "failover-host reservation is ignored",
+			hypervisors: []hv1.Hypervisor{
+				{
+					ObjectMeta: v1.ObjectMeta{
+						Name: "node001-bb088",
+						Labels: map[string]string{
+							"topology.kubernetes.io/zone": "qa-1a",
+						},
+					},
+					Status: hv1.HypervisorStatus{
+						EffectiveCapacity: map[hv1.ResourceName]resource.Quantity{
+							hv1.ResourceCPU:    resource.MustParse("128"),
+							hv1.ResourceMemory: resource.MustParse("512Gi"),
+						},
+						Allocation: map[hv1.ResourceName]resource.Quantity{
+							hv1.ResourceCPU:    resource.MustParse("64"),
+							hv1.ResourceMemory: resource.MustParse("256Gi"),
+						},
+						Traits: []string{},
+					},
+				},
+			},
+			reservations: []v1alpha1.Reservation{
+				{
+					ObjectMeta: v1.ObjectMeta{
+						Name: "failover-host-1",
+					},
+					Spec: v1alpha1.ReservationSpec{
+						Type:             v1alpha1.ReservationTypeFailoverHost,
+						SchedulingDomain: v1alpha1.SchedulingDomainNova,
+						TargetHost:       "node001-bb088",
+						Resources: map[hv1.ResourceName]resource.Quantity{
+							hv1.ResourceCPU:    resource.MustParse("128"),
+							hv1.ResourceMemory: resource.MustParse("512Gi"),
+						},
+					},
+					Status: v1alpha1.ReservationStatus{
+						Host: "node001-bb088",
+						Conditions: []v1.Condition{
+							{Type: v1alpha1.ReservationConditionReady, Status: v1.ConditionTrue},
+						},
+					},
+				},
+			},
+			expectedMetrics: []collectedVMwareMetric{
+				kvmTotalMetric("node001-bb088", "cpu", "qa-1a", 128),
+				kvmTotalMetric("node001-bb088", "ram", "qa-1a", 549755813888), // 512Gi
+				kvmUsageMetric("node001-bb088", "cpu", "utilized", "qa-1a", 64),
+				kvmUsageMetric("node001-bb088", "ram", "utilized", "qa-1a", 274877906944), // 256Gi
+				kvmUsageMetric("node001-bb088", "cpu", "reserved", "qa-1a", 0),
+				kvmUsageMetric("node001-bb088", "ram", "reserved", "qa-1a", 0),
+				// Failover-host reservation ignored: neither failover nor available reflect it.
+				kvmUsageMetric("node001-bb088", "cpu", "failover", "qa-1a", 0),
+				kvmUsageMetric("node001-bb088", "ram", "failover", "qa-1a", 0),
+				kvmUsageMetric("node001-bb088", "cpu", "available", "qa-1a", 64),           // 128-64-0-0
+				kvmUsageMetric("node001-bb088", "ram", "available", "qa-1a", 274877906944), // 512Gi-256Gi
+			},
+		},
+		{
 			name: "payg capacity clamped to zero when overcommitted",
 			hypervisors: []hv1.Hypervisor{
 				{
