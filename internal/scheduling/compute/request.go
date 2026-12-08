@@ -225,6 +225,7 @@ func (r PlacementRequest) GetTraceLogArgs() []any {
 		"req", r.RequestID,
 		"user", r.UserID,
 		"project", r.ProjectID,
+		"instance", r.InstanceUUID,
 	}
 }
 
