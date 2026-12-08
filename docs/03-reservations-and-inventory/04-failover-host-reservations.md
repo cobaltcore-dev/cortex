@@ -464,7 +464,12 @@ stateDiagram-v2
   `FailoverHostActive` condition rather than a condition of its own: a freshly created reservation is
   Designated by default.
 - **Active** — the host is empty and ready to absorb an evacuation (the `FailoverHostActive` condition is
-  True). Only from here on can an evacuation be routed onto it.
+  True). Only from here on can an evacuation be routed onto it. **Active is sticky: once a host has drained
+  successfully it is never demoted.** If a VM nonetheless appears on an Active, not-in-use host — the filter
+  should have kept ordinary placements off it, so this is an invariant violation — the controller deliberately
+  does *not* re-drain it (a stale in-use read could otherwise migrate a genuine evacuee off its rescue host).
+  Instead it flags the host in the `cortex_failover_host_reservations_reoccupied` gauge so an alert escalates it
+  for manual intervention.
 - **Failed** — draining failed repeatedly or took too long; the host is held back from being re-chosen for a
   cooldown period.
 - **In Use** — a gang evacuation onto this host is underway (and may absorb further failures until it
@@ -477,6 +482,98 @@ stateDiagram-v2
 > Treat this diagram as the *intended progression*, not a strict state machine. The stages are tracked
 > independently rather than as a single current-state field, so the arrows show the normal path rather than the
 > only possible transitions.
+
+### Draining a host to Active
+
+A freshly designated reservation already blocks new placements, but it is not yet a usable evacuation target:
+its host may still run workload. Advancing it **Designated → Active** is the job of the **drain controller**
+(the "failover host lifecycle reconciler"), a second, watch-driven controller separate from the partitioning
+loop above. The partitioning controller only ever writes a reservation's *spec and labels*; the drain
+controller owns its *status* — the `FailoverHostActive` condition and the deletion of reservations that can no
+longer be made Active. (The Matcher, further down, only ever advances `Active → InUse` and only ever *selects*
+`Active` reservations, so advancing `Designated → Active` is exclusively the drain controller's concern. Active
+is never demoted back to Designated.)
+
+Draining live-migrates workloads around the datacenter, so it is **opt-in and off by default**: when the
+feature flag is disabled the drain controller is not even started, and no reservation is ever marked Active.
+When enabled, it reconciles each failover host reservation like so:
+
+- **Is the host empty?** Emptiness is read from the vm-operator `VirtualMachine` resources: a host counts as
+  occupied only if Nova reports a VM on it that is neither being pruned nor already deleted. If the host is
+  empty, the reservation is marked **Active** (`FailoverHostActive=True`, reason `HostDrained`) and
+  reconciliation finishes. The controller watches the VMs, so any VM starting or stopping to occupy a host —
+  being placed, migrating away, being pruned or reaching Nova status `DELETED` — re-evaluates that host's
+  reservation right away.
+- **Did a VM leak onto an already-Active host?** An Active reservation is left Active — once Active it may
+  legitimately receive inbound VMs from a gang evacuation (`InUse`), and the controller never demotes it. A VM
+  on an Active reservation that is *not* In Use is an anomaly: the `filter_failover_host` filter is supposed to
+  keep ordinary placements off reserved hosts. The controller does **not** re-drain such a host — re-draining
+  could migrate a genuine evacuee off its rescue host if an in-use write had not yet propagated to the
+  controller's cache. Instead it counts the host in the `cortex_failover_host_reservations_reoccupied` gauge
+  (in-use hosts excluded, as they legitimately hold evacuees), which an alert escalates for manual intervention:
+  move the squatting VM off and investigate why the filter let it land.
+- **If not, drain it.** The controller creates a `Rescheduling` with the `drain` action targeting the host and
+  `reserve: true`, protecting freed capacity from new workloads during draining. The drain uses the reservation's
+  name and records its UID in a label: each reservation has at most one drain at a time. Owner references are
+  deliberately avoided because reservations and reschedulings may live in different clusters; deleting a
+  reservation does not automatically garbage-collect its drain. **At most one failover host drain
+  runs at a time across the whole fleet** — other designated hosts wait their turn, so the controller can never
+  trigger drains everywhere at once. Every change to a drain wakes all not-yet-Active reservations, so the next
+  host starts draining as soon as the slot frees up. A reservation-specific drain watch would not wake other
+  waiting reservations. A `Failed` drain keeps holding the slot until it is removed after cleanup (it may carry
+  partial state). Failed or rejected drains are checked
+  again after `retryBackoff`; a replacement is created only after the previous drain is removed. The current
+  rescheduler's failed-drain cleanup is a stub, and it does not automatically prune failed or rejected drains.
+  When a reservation is recreated with the same name, a stale succeeded or rejected drain is removed before
+  creating its replacement; an in-progress or failed drain is left untouched until cleanup.
+- **When the drain reports success, verify before trusting it.** A `Succeeded` drain is treated as a hint, not
+  proof: the controller independently re-checks the host is empty (via the VM resources) before marking the
+  reservation Active. A drain that succeeded but left workload behind leaves the reservation Designated; it is
+  not re-drained, and either goes Active once the workload leaves or is cleaned up by the TTL.
+- **Failure and timeouts delete the reservation.** If the host's hypervisor disappears, or the reservation
+  cannot be made Active within a conservative TTL (default `24h`) since its creation, the reservation is simply
+  **deleted** — the partitioning generator then designates a fresh one on its next pass. An *unready* (but still
+  present) hypervisor is deliberately *not* a delete trigger: the generator lists every hypervisor regardless of
+  readiness, so deleting on unready would race it recreating the reservation each interval; a genuinely
+  unschedulable host instead stops being designated, and the TTL cleans up anything left stuck. A waiting
+  reservation is requeued for its TTL deadline, so the TTL fires even if nothing else changes in the meantime.
+
+### Completing an evacuation (InUse → Used)
+
+Once a gang evacuation lands on an Active reservation the Matcher marks it **In Use** and records the failed
+host in `status.failoverHostReservation.sourceHost`. From there the drain controller deliberately stops
+touching it, so evacuated VMs pile onto the reserved host and stay. Releasing the reservation once the
+evacuation has served its purpose is the job of the **completion controller**, a third watch-driven controller
+alongside the partitioning and drain controllers. It owns the `FailoverHostCompleted` condition and the final
+deletion of In Use reservations.
+
+Like the drain controller, completion is **opt-in and off by default** (it deletes reservations, which changes
+fleet capacity): when the feature flag is disabled the controller is not started. When enabled, it reconciles
+each In Use failover host reservation like so:
+
+- **Is the source host evicted?** Completion reads `status.evicted` on the source host's
+  `Hypervisor` resource (`status.failoverHostReservation.sourceHost`), not the reserved host. The hypervisor
+  operator sets `evicted` once no instances remain under active maintenance mode — the authoritative "the
+  evacuation is done" signal. The controller watches the `Hypervisor`, so the source flipping its evicted status
+  re-evaluates the reservation right away. If the source `Hypervisor` object cannot be found, the controller
+  cannot tell and simply skips rather than assuming the evacuation is complete.
+- **When it first goes evicted, start a grace period.** The controller sets `FailoverHostCompleted=True` (reason
+  `EvacuationComplete`) and requeues at the grace deadline. The grace period (default `24h`) is measured from
+  that condition's `lastTransitionTime`, which survives controller restarts. It exists to avoid rapid
+  evacuate ↔ reserve-new-host loops when workloads flap: a host that empties only briefly does not immediately
+  lose its reservation.
+- **If the source is re-occupied before grace elapses, reset the timer.** The controller flips the condition to
+  `FailoverHostCompleted=False` (reason `SourceReoccupied`) when the source is no longer evicted; the next time
+  it reports evicted the condition goes True again with a fresh timestamp, restarting the clock.
+- **When the grace period elapses with the source still evicted, delete the reservation.** The reserved host
+  becomes a regular host again, continuing to host the once-failed-over workload. The partitioning generator
+  designates a fresh failover host on its next pass to restore the partition's headroom.
+
+A gang evacuation that never drains its source host — a VM that will not live-migrate, no capacity on the
+reserved host, or a wedged source — leaves the reservation stuck In Use and never completes. The
+`cortex_failover_host_reservations_evacuating` gauge counts such reservations (In Use with a source host that
+does not yet report itself evicted), and the `CortexNovaFailoverHostEvacuationStuck` alert escalates when the
+count stays non-zero.
 
 ## How failover host reservations affect scheduling
 
@@ -572,29 +669,51 @@ workload present on the host.
 
 ## Configuration
 
-Enable the controller and configure it under the nested `failover.hosts` key:
+Enable the controllers and configure them under the nested `failoverhost` key, one sub-key per concern:
 
 ```yaml
 enabledControllers:
   - failover-host-reservations-controller
+  - failover-host-drain-controller        # optional: drains designated hosts to Active
+  - failover-host-completion-controller    # optional: releases in-use hosts once evacuation completes
 # ...
-failover:
-  hosts:
+failoverhost:
+  partitioning:
     ratio: 0.1                 # fraction of each partition to reserve (0, 1]
     minimum: 1                 # floor per partition, > 0
     generationInterval: 5m     # how often to recompute, ≥ 1m
-    externalSchedulerURL: "http://localhost:8080/scheduler/nova/external"
+  drain:
+    enabled: false             # gates the whole drain controller (off by default)
+    ttl: 24h                   # delete a reservation stuck non-Active this long
+    retryBackoff: 1m           # wait before retrying after a failed drain
+  completion:
+    enabled: false             # gates the whole completion controller (off by default)
+    gracePeriod: 24h           # source must stay empty this long before deletion
 ```
 
 The flavors the partitioning is seeded from (see [Step 1](#step-1--discover-who-can-rescue-whom)) are read
 from the `flavor-groups` Knowledge CRD, which Cortex already extracts into the cluster — so the controller
 needs no OpenStack credentials of its own to enumerate them.
 
+The **drain controller** that advances designated reservations to Active (see
+[Draining a host to Active](#draining-a-host-to-active)) is a separate `enabledControllers` entry,
+`failover-host-drain-controller`, and reads its settings from `failoverhost.drain`. It is off by default
+(`enabled: false`): draining live-migrates workloads, so it is deliberately opt-in. When disabled the
+controller is not started and no reservation is marked Active. The `ttl` bounds how long a reservation may stay
+non-Active before it is deleted and regenerated, and is intentionally conservative.
+
+The **completion controller** that releases In Use reservations once their evacuation finishes (see
+[Completing an evacuation](#completing-an-evacuation-inuse--used)) is a third `enabledControllers` entry,
+`failover-host-completion-controller`, and reads its settings from `failoverhost.completion`. It too is off by
+default (`enabled: false`): completing a reservation deletes it, which returns the reserved host to regular
+capacity. The `gracePeriod` (default `24h`) is how long the source host must stay empty before deletion,
+guarding against rapid evacuate ↔ reserve loops.
+
 > [!NOTE]
-> The settings live under `failover.hosts` as a deliberate example of grouping a controller's config under its
-> own key rather than adding more flat top-level keys. This is independent of the (deprecated) slot-based
-> failover controller configured alongside it. Bad values for `ratio`, `minimum`, or the interval are rejected
-> at startup.
+> The settings live under `failoverhost`, with one sub-key per concern (`partitioning`, `drain`, `completion`),
+> as a deliberate example of grouping a controller's config under its own key rather than adding more flat
+> top-level keys. This is independent of the (deprecated) slot-based failover controller configured alongside
+> it. Bad values for `ratio`, `minimum`, or the interval are rejected at startup.
 
 Like the other reservation kinds, failover host reservations make a host look fuller to the pipeline than its
 raw capacity suggests — here by reserving the host **entirely**. The next page turns from the *kinds* of

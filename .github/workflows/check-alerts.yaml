@@ -2,7 +2,7 @@ name: Check Alerts using Promtool
 on:
   pull_request:
     paths:
-      - 'helm/bundles/*/templates/alerts.yaml'
+      - 'helm/bundles/*/templates/alerts*.yaml'
       - 'helm/bundles/*/values.yaml'
       - 'helm/bundles/*/Chart.yaml'
       - 'helm/library/**'
