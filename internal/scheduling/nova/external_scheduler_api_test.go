@@ -41,9 +41,10 @@ func (m *mockRunner) Run(ctx context.Context, req compute.PlacementRequest, _ co
 // not invoke the post-hook, or provide their own).
 func newTestAPI(config HTTPAPIConfig, r runner) *httpAPI {
 	return &httpAPI{
-		monitor:   scheduling.NewSchedulerMonitor(),
-		scheduler: r,
-		config:    config,
+		monitor:    scheduling.NewSchedulerMonitor(),
+		scheduler:  r,
+		azResolver: noopAZResolver{},
+		config:     config,
 	}
 }
 
@@ -54,11 +55,18 @@ func newTestAPIWithScheduler(config HTTPAPIConfig, scheduler runner, crRecorder 
 	return &httpAPI{
 		monitor:      scheduling.NewSchedulerMonitor(),
 		scheduler:    scheduler,
+		azResolver:   noopAZResolver{},
 		crRecorder:   crRecorder,
 		featureGates: featureGates,
 		config:       config,
 	}
 }
+
+// noopAZResolver is an AZResolver that leaves the request untouched, for tests
+// that don't exercise region/AZ resolution.
+type noopAZResolver struct{}
+
+func (noopAZResolver) Resolve(context.Context, *compute.PlacementRequest) error { return nil }
 
 // passthroughGatherer is a CandidateGatherer that leaves the request's hosts
 // unchanged (tests seed their own host sets).

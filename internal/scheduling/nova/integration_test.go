@@ -344,6 +344,7 @@ func NewIntegrationTestServer(t *testing.T, pipelineConfig PipelineConfig, objec
 		monitor:    lib.NewSchedulerMonitor(), // Create new monitor but don't register
 		scheduler:  scheduler,
 		vmHandler:  &VirtualMachineHandler{Client: k8sClient},
+		azResolver: noopAZResolver{},
 		crRecorder: crs.Recorder{Client: k8sClient},
 	}
 

@@ -278,15 +278,12 @@ func (httpAPI *httpAPI) NovaExternalScheduler(w http.ResponseWriter, r *http.Req
 	// Placement (the AZ filter) and VM-resource creation then share one decided
 	// location instead of inferring it from the winning host — which also lets a
 	// placement that finds no host still carry a location. The resolver no-ops
-	// for requests cortex doesn't own (non-KVM, non-Nova intents).
-	if httpAPI.featureGates.VirtualMachineCreation {
-		if err := httpAPI.azResolver.Resolve(ctx, &schedReq); err != nil {
-			if httpAPI.featureGates.VirtualMachineCreationMandatory {
-				c.Respond(logger, http.StatusInternalServerError, err, "failed to resolve availability zone")
-				return
-			}
-			logger.Error(err, "failed to resolve availability zone, continuing with request as-is")
-		}
+	// for requests cortex doesn't own (non-KVM, non-Nova intents). A failure is
+	// non-fatal: placement continues with the request's original location, and
+	// VM creation (if enabled and mandatory) still fails downstream if it needs
+	// one.
+	if err := httpAPI.azResolver.Resolve(ctx, &schedReq); err != nil {
+		logger.Error(err, "failed to resolve region/availability zone, continuing with request as-is")
 	}
 
 	// Side effects run as a single post-hook after the pipeline, under the
