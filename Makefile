@@ -47,6 +47,15 @@ lint-fix: golangci-lint ## Run golangci-lint linter and perform fixes
 test: ## Run all tests.
 	go test ./...
 
+.PHONY: test-unit
+test-unit: ## Run colocated unit and component tests.
+	@packages="$$(go list ./...)" && \
+	go test $$(printf '%s\n' "$$packages" | grep -Ev '/tests/integration(/|$$)')
+
+.PHONY: test-integration
+test-integration: ## Run cross-package integration tests.
+	go test ./tests/integration/...
+
 .PHONY: testsum
 testsum: gotestsum ## Run all tests (clean output for passing, verbose for failing). Options: WATCH=1, RUN=<pattern>, PACKAGE=<pkg>, FORMAT=<fmt> (e.g., standard-verbose for all output)
 	$(GOTESTSUM) \

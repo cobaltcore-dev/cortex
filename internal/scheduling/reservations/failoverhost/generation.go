@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/cobaltcore-dev/cortex/api/v1alpha1"
+	"github.com/cobaltcore-dev/cortex/internal/scheduling/compute"
 	hv1 "github.com/cobaltcore-dev/openstack-hypervisor-operator/api/v1"
 	corev1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -30,6 +31,21 @@ type ReservationGenerator interface {
 	// touching the published desired state; the generator has already logged the
 	// reason and recorded the abort metric.
 	Generate(ctx context.Context) (desired map[corev1.ObjectReference]v1alpha1.Reservation, topo topology, ok bool)
+}
+
+// NewReservationGenerator builds the production failover-host generation pipeline.
+func NewReservationGenerator(c client.Client, scheduler *compute.Placement, config PartitioningConfig, monitor *Monitor) ReservationGenerator {
+	return &pipelineGenerator{
+		Client:  c,
+		Monitor: monitor,
+		seeder:  &seeder{k8s: c},
+		pathFinder: &evacuationPathFinder{
+			scheduler: scheduler,
+			monitor:   monitor,
+		},
+		partitionBuilder:   cliquePartitionBuilder{},
+		reservationPlanner: ratioReservationPlanner{ratio: config.Ratio, minimum: config.Minimum},
+	}
 }
 
 // topology is the host layout a single calculation pass reasons over: every

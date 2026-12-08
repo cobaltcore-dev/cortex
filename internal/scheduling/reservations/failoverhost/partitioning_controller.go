@@ -344,17 +344,7 @@ func (c *PartitioningController) SetupWithManager(mgr ctrl.Manager) error {
 		if c.Scheduler == nil {
 			return errors.New("scheduler cannot be nil")
 		}
-		c.generator = &pipelineGenerator{
-			Client:  c.Client,
-			Monitor: c.Monitor,
-			seeder:  &seeder{k8s: c.Client},
-			pathFinder: &evacuationPathFinder{
-				scheduler: c.Scheduler,
-				monitor:   c.Monitor,
-			},
-			partitionBuilder:   cliquePartitionBuilder{},
-			reservationPlanner: ratioReservationPlanner{ratio: c.Config.Ratio, minimum: c.Config.Minimum},
-		}
+		c.generator = NewReservationGenerator(c.Client, c.Scheduler, c.Config, c.Monitor)
 	}
 
 	c.reconcileCh = make(chan event.GenericEvent)
