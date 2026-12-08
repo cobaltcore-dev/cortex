@@ -157,6 +157,8 @@ func (s *FilterHasEnoughCapacity) Run(traceLog logr.Logger, request compute.Plac
 // entitled to the reservation's capacity; otherwise the reservation blocks.
 //
 // The decision mirrors the historical per-type logic:
+//   - A failover-host reservation never blocks here regardless of state;
+//     filter_failover_host owns keeping workloads off reserved hosts.
 //   - An unconfirmed-but-placed reservation (TargetHost/Status.Host set, not Ready) always
 //     blocks — an unconfirmed slot must not be unlocked for anyone.
 //   - A committed-resource slot unlocks for a normal placement whose project and
@@ -170,6 +172,14 @@ func (s *FilterHasEnoughCapacity) reservationBlocks(
 	reservation v1alpha1.Reservation,
 	lockReserved bool,
 ) bool {
+
+	// Failover-host reservations never block capacity here; filter_failover_host
+	// owns the policy of keeping workloads off reserved hosts across the whole
+	// lifecycle. They never set the Ready condition, so without this early return
+	// the not-ready guard below would wrongly block their target host.
+	if reservation.Spec.Type == v1alpha1.ReservationTypeFailoverHost {
+		return false
+	}
 
 	// Not placed yet: nothing to block. Placed-but-not-ready: always block.
 	if !reservation.IsReady() {
@@ -207,9 +217,6 @@ func (s *FilterHasEnoughCapacity) reservationBlocks(
 			return false
 		}
 		return true
-	case v1alpha1.ReservationTypeFailoverHost:
-		// Failover-host reservations are handled by the dedicated filter, so this filter does not block them.
-		return false
 	}
 	return true
 }

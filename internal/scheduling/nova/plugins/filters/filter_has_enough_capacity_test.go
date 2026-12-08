@@ -609,6 +609,57 @@ func TestFilterHasEnoughCapacity_ReservationTypes(t *testing.T) {
 			expectedHosts: []string{"host2", "host3"},
 			filteredHosts: []string{"host1", "host4"},
 		},
+		{
+			// Regression test: a failover-host reservation never sets the Ready
+			// condition, so without the dedicated early return it would be caught by
+			// the not-ready guard and wrongly block its target host. The capacity
+			// filter must leave the host's capacity free; filter_failover_host owns
+			// keeping workloads off reserved hosts.
+			name: "Failover-host reservation (not ready) does not block its target host",
+			reservations: []*v1alpha1.Reservation{
+				{
+					ObjectMeta: metav1.ObjectMeta{Name: "failover-host-res"},
+					Spec: v1alpha1.ReservationSpec{
+						Type:       v1alpha1.ReservationTypeFailoverHost,
+						TargetHost: "host1",
+						Resources: map[hv1.ResourceName]resource.Quantity{
+							hv1.ResourceCPU:    resource.MustParse("16"),
+							hv1.ResourceMemory: resource.MustParse("32Gi"),
+						},
+					},
+					// No Status.Conditions — Ready=false, as failover-host reservations always are.
+					Status: v1alpha1.ReservationStatus{},
+				},
+			},
+			request:       newNovaRequest("instance-123", "project-A", "gp-1", 4, "8Gi", false, []string{"host1", "host2", "host3", "host4"}),
+			opts:          FilterHasEnoughCapacityOpts{LockReserved: false},
+			expectedHosts: []string{"host1", "host2", "host3"},
+			filteredHosts: []string{"host4"},
+		},
+		{
+			// A failover-host reservation does not block even when LockReserved is set
+			// (that flag only locks committed-resource slots). Its reserved capacity is
+			// handed back as free regardless.
+			name: "Failover-host reservation does not block even with LockReserved",
+			reservations: []*v1alpha1.Reservation{
+				{
+					ObjectMeta: metav1.ObjectMeta{Name: "failover-host-res"},
+					Spec: v1alpha1.ReservationSpec{
+						Type:       v1alpha1.ReservationTypeFailoverHost,
+						TargetHost: "host1",
+						Resources: map[hv1.ResourceName]resource.Quantity{
+							hv1.ResourceCPU:    resource.MustParse("16"),
+							hv1.ResourceMemory: resource.MustParse("32Gi"),
+						},
+					},
+					Status: v1alpha1.ReservationStatus{},
+				},
+			},
+			request:       newNovaRequest("instance-123", "project-A", "gp-1", 4, "8Gi", false, []string{"host1", "host2", "host3", "host4"}),
+			opts:          FilterHasEnoughCapacityOpts{LockReserved: true},
+			expectedHosts: []string{"host1", "host2", "host3"},
+			filteredHosts: []string{"host4"},
+		},
 	}
 
 	for _, tt := range tests {
