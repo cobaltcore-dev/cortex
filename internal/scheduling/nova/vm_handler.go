@@ -34,12 +34,12 @@ type VirtualMachineHandler struct {
 }
 
 // Upsert creates or patches the VirtualMachine resource described by the
-// scheduling result and request. Region and AZ are resolved up front (by the
-// HTTP layer, from the hypervisor inventory) and passed in; they are immutable
-// on the CRD and only written on create. Mutable fields (target host, cortex
-// spec, labels) are patched on updates. A human-readable explanation of the
-// result and the intent are recorded on the VM's cortex spec.
-func (h *VirtualMachineHandler) Upsert(ctx context.Context, result compute.PlacementResult, request api.ExternalSchedulerRequest, intent v1alpha1.SchedulingIntent, region, az string) error {
+// scheduling result and request. Region and AZ are read from schedReq, where the
+// resolver settled them up front; they are immutable on the CRD and only written
+// on create. Mutable fields (target host, cortex spec, labels) are patched on
+// updates. A human-readable explanation of the result and the intent are
+// recorded on the VM's cortex spec.
+func (h *VirtualMachineHandler) Upsert(ctx context.Context, result compute.PlacementResult, request api.ExternalSchedulerRequest, schedReq compute.PlacementRequest, intent v1alpha1.SchedulingIntent) error {
 	log := ctrl.LoggerFrom(ctx)
 
 	if result.TargetHost == nil {
@@ -47,6 +47,7 @@ func (h *VirtualMachineHandler) Upsert(ctx context.Context, result compute.Place
 		return nil
 	}
 
+	region, az := schedReq.Region, schedReq.AvailabilityZone
 	if region == "" || az == "" {
 		return fmt.Errorf("missing region or availability zone for virtual machine %q: region=%q az=%q", request.Spec.Data.InstanceUUID, region, az)
 	}

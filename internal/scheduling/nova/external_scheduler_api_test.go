@@ -68,21 +68,23 @@ func (passthroughGatherer) MutateWithAllCandidates(context.Context, *compute.Pla
 	return nil
 }
 
-// stubAZResolver is a test double for AZResolver returning fixed values and
-// recording the arguments it was called with.
+// stubAZResolver is a test double for AZResolver that writes fixed values onto
+// the request and records that it was called.
 type stubAZResolver struct {
-	region, az   string
-	err          error
-	gotUUID      string
-	gotRequested string
-	called       bool
+	region, az string
+	err        error
+	called     bool
+	gotUUID    string
 }
 
-func (s *stubAZResolver) Resolve(_ context.Context, instanceUUID, requestedAZ string) (region, az string, err error) {
+func (s *stubAZResolver) Resolve(_ context.Context, req *compute.PlacementRequest) error {
 	s.called = true
-	s.gotUUID = instanceUUID
-	s.gotRequested = requestedAZ
-	return s.region, s.az, s.err
+	s.gotUUID = req.InstanceUUID
+	if s.err != nil {
+		return s.err
+	}
+	req.Region, req.AvailabilityZone = s.region, s.az
+	return nil
 }
 
 func TestNewAPI(t *testing.T) {
@@ -999,8 +1001,8 @@ func TestNovaExternalScheduler_ResolvesAZForInitialPlacement(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200 (body: %s)", w.Code, w.Body.String())
 	}
-	if !resolver.called || resolver.gotUUID != "vm-create-1" || resolver.gotRequested != "" {
-		t.Errorf("resolver called=%v uuid=%q requested=%q", resolver.called, resolver.gotUUID, resolver.gotRequested)
+	if !resolver.called || resolver.gotUUID != "vm-create-1" {
+		t.Errorf("resolver called=%v uuid=%q", resolver.called, resolver.gotUUID)
 	}
 	if gotReq.AvailabilityZone != "az-9" || gotReq.Region != "region-9" {
 		t.Errorf("pipeline request az/region = %q/%q, want az-9/region-9", gotReq.AvailabilityZone, gotReq.Region)
