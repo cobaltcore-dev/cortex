@@ -65,6 +65,7 @@ func (r ExternalSchedulerRequest) GetTraceLogArgs() []any {
 		"req", r.Context.RequestID,
 		"user", r.Context.UserID,
 		"project", r.Context.ProjectID,
+		"instance", r.Spec.Data.InstanceUUID,
 	}
 }
 func (r ExternalSchedulerRequest) Filter(includedHosts map[string]float64) lib.FilterWeigherPipelineRequest {
