@@ -3,6 +3,6 @@ name: cortex
 description: A Helm chart to distribute cortex.
 type: application
 version: 0.9.5
-appVersion: "sha-25fdafe3"
+appVersion: "sha-8c81a37c"
 icon: "https://example.com/icon.png"
 dependencies: []
