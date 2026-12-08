@@ -43,6 +43,8 @@ func (c HTTPAPIConfig) forcedDestinationEnabled() bool {
 type HTTPAPI interface {
 	// Bind the server handlers.
 	Init(*http.ServeMux)
+	// Handle a Nova external-scheduler request.
+	NovaExternalScheduler(http.ResponseWriter, *http.Request)
 }
 
 // runner is the subset of compute.Placement the HTTP API depends on. It is an

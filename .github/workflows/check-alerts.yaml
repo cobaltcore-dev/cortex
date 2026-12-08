@@ -2,7 +2,7 @@ name: Check Alerts using Promtool
 on:
   pull_request:
     paths:
-      - 'helm/bundles/*/templates/alerts.yaml'
+      - 'helm/bundles/*/templates/alerts*.yaml'
       - 'helm/bundles/*/values.yaml'
       - 'helm/bundles/*/Chart.yaml'
       - 'helm/library/**'
@@ -13,10 +13,10 @@ permissions:
 
 jobs:
   lint:
-    # Pinned to ubuntu-26.04 so the pre-installed helm and yq versions are
+    # Pinned to ubuntu-24.04 so the pre-installed helm and yq versions are
     # stable. helm and yq come from the base runner image (no install step
-    # needed); promtool is installed by the peimanja action below.
-    runs-on: ubuntu-26.04
+    # needed); promtool is downloaded in the check step below.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -69,9 +69,15 @@ jobs:
           ls -la rendered/
 
       - name: Check rules with promtool
-        uses: peimanja/promtool-github-actions@741be6fd6b8ee6a1d777ea020076b70c6233b3a1 # v0.0.2
-        with:
-          promtool_actions_subcommand: 'rules'
-          promtool_actions_files: 'rendered/*.yaml'
-          promtool_actions_version: 'latest'
-          promtool_actions_comment: 'false'
+        env:
+          PROMTOOL_VERSION: "3.16.0"
+        run: |
+          set -euo pipefail
+          # promtool ships inside the official Prometheus release tarball. We
+          # install it directly rather than via a third-party action, which the
+          # repo's action allowlist does not permit.
+          tarball="prometheus-${PROMTOOL_VERSION}.linux-amd64"
+          curl -sSfL -o promtool.tar.gz \
+            "https://github.com/prometheus/prometheus/releases/download/v${PROMTOOL_VERSION}/${tarball}.tar.gz"
+          tar -xzf promtool.tar.gz "${tarball}/promtool"
+          ./"${tarball}/promtool" check rules rendered/*.yaml

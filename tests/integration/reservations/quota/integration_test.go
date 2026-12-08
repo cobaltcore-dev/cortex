@@ -1,7 +1,7 @@
 // Copyright SAP SE
 // SPDX-License-Identifier: Apache-2.0
 
-package quota
+package quota_test
 
 import (
 	"context"
@@ -12,6 +12,7 @@ import (
 	"github.com/cobaltcore-dev/cortex/api/v1alpha1"
 	"github.com/cobaltcore-dev/cortex/internal/knowledge/extractor/plugins/compute"
 	"github.com/cobaltcore-dev/cortex/internal/scheduling/reservations"
+	"github.com/cobaltcore-dev/cortex/internal/scheduling/reservations/quota"
 	hv1 "github.com/cobaltcore-dev/openstack-hypervisor-operator/api/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -1059,7 +1060,7 @@ type IntegrationTestCase struct {
 type integrationTestEnv struct {
 	t          *testing.T
 	client     client.Client
-	controller *QuotaController
+	controller *quota.QuotaController
 	vmSource   *mockVMSource
 }
 
@@ -1132,11 +1133,11 @@ func newIntegrationTestEnv(t *testing.T, tc IntegrationTestCase) *integrationTes
 		},
 	}
 
-	controller := &QuotaController{
+	controller := &quota.QuotaController{
 		Client:   k8sClient,
 		VMSource: vmSrc,
 		Config:   testQuotaConfig(),
-		Metrics:  NewQuotaMetrics(nil), // no-op metrics
+		Metrics:  quota.NewQuotaMetrics(nil), // no-op metrics
 	}
 
 	return &integrationTestEnv{
@@ -1483,4 +1484,41 @@ func makeHV(name string, instances []hv1.Instance) *hv1.Hypervisor {
 
 func activeInstance(id string) hv1.Instance {
 	return hv1.Instance{ID: id, Active: true}
+}
+
+func testQuotaConfig() quota.QuotaControllerConfig {
+	config := quota.DefaultQuotaControllerConfig()
+	config.CRStateFilter = []v1alpha1.CommitmentStatus{v1alpha1.CommitmentStatusConfirmed}
+	return config
+}
+
+type mockVMSource struct {
+	listVMs        func(context.Context) ([]reservations.VM, error)
+	getVM          func(context.Context, string) (*reservations.VM, error)
+	isServerActive func(context.Context, string) (bool, error)
+	getDeletedVM   func(context.Context, string) (*reservations.DeletedVMInfo, error)
+}
+
+func (m *mockVMSource) ListVMsByProject(context.Context, string) ([]reservations.VM, error) {
+	return nil, nil
+}
+
+func (m *mockVMSource) ListVMs(ctx context.Context) ([]reservations.VM, error) {
+	return m.listVMs(ctx)
+}
+
+func (m *mockVMSource) GetVM(ctx context.Context, uuid string) (*reservations.VM, error) {
+	return m.getVM(ctx, uuid)
+}
+
+func (m *mockVMSource) ListVMsOnHypervisors(context.Context, *hv1.HypervisorList, bool) ([]reservations.VM, error) {
+	return nil, nil
+}
+
+func (m *mockVMSource) IsServerActive(ctx context.Context, uuid string) (bool, error) {
+	return m.isServerActive(ctx, uuid)
+}
+
+func (m *mockVMSource) GetDeletedVMInfo(ctx context.Context, uuid string) (*reservations.DeletedVMInfo, error) {
+	return m.getDeletedVM(ctx, uuid)
 }

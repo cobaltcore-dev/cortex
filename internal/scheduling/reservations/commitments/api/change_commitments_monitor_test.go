@@ -6,10 +6,12 @@ package api
 import (
 	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/sapcc/go-api-declarations/liquid"
+	"go.xyrillian.de/gg/option"
 )
 
 func TestChangeCommitmentsAPIMonitor_MetricsRegistration(t *testing.T) {
@@ -198,7 +200,7 @@ func TestChangeCommitmentsAPIMonitor_MetricLabels(t *testing.T) {
 func TestComputeNetUnitDeltas(t *testing.T) {
 	testCases := []struct {
 		name     string
-		request  CommitmentChangeRequest
+		request  liquid.CommitmentChangeRequest
 		expected map[string]int64 // resourceName → expected net delta
 	}{
 		{
@@ -287,7 +289,7 @@ func TestComputeNetUnitDeltas(t *testing.T) {
 func TestCountCommitments(t *testing.T) {
 	testCases := []struct {
 		name     string
-		request  CommitmentChangeRequest
+		request  liquid.CommitmentChangeRequest
 		expected int
 	}{
 		{
@@ -337,4 +339,77 @@ func TestCountCommitments(t *testing.T) {
 			}
 		})
 	}
+}
+
+type TestCommitment struct {
+	ResourceName   liquid.ResourceName
+	ProjectID      string
+	ConfirmationID string
+	OldState       string
+	State          string
+	Amount         uint64
+}
+
+func createCommitment(resourceName, projectID, uuid, state string, amount uint64) TestCommitment { //nolint:unparam // fields mirror the API request
+	return TestCommitment{
+		ResourceName: liquid.ResourceName(resourceName), ProjectID: projectID,
+		ConfirmationID: uuid, State: state, Amount: amount,
+	}
+}
+
+func deleteCommitment(resourceName, projectID, uuid, state string, amount uint64) TestCommitment { //nolint:unparam // fields mirror the API request
+	return TestCommitment{
+		ResourceName: liquid.ResourceName(resourceName), ProjectID: projectID,
+		ConfirmationID: uuid, OldState: state, Amount: amount,
+	}
+}
+
+func newCommitmentRequest(az string, dryRun bool, infoVersion int64, changes ...TestCommitment) liquid.CommitmentChangeRequest { //nolint:unparam // fields mirror the API request
+	req := liquid.CommitmentChangeRequest{
+		AZ: liquid.AvailabilityZone(az), DryRun: dryRun, InfoVersion: infoVersion,
+		ByProject: make(map[liquid.ProjectUUID]liquid.ProjectCommitmentChangeset),
+	}
+	for _, change := range changes {
+		projectID := liquid.ProjectUUID(change.ProjectID)
+		project := req.ByProject[projectID]
+		if project.ByResource == nil {
+			project.ByResource = make(map[liquid.ResourceName]liquid.ResourceCommitmentChangeset)
+		}
+		commitment := liquid.Commitment{
+			UUID: liquid.CommitmentUUID(change.ConfirmationID), Amount: change.Amount,
+			OldStatus: option.None[liquid.CommitmentStatus](), NewStatus: option.None[liquid.CommitmentStatus](),
+			ExpiresAt: time.Now().Add(365 * 24 * time.Hour),
+		}
+		if change.OldState != "" {
+			commitment.OldStatus = option.Some(liquid.CommitmentStatus(change.OldState))
+		}
+		if change.State != "" {
+			commitment.NewStatus = option.Some(liquid.CommitmentStatus(change.State))
+		}
+		resource := project.ByResource[change.ResourceName]
+		resource.Commitments = append(resource.Commitments, commitment)
+		switch change.OldState {
+		case "confirmed":
+			resource.TotalConfirmedBefore += change.Amount
+		case "guaranteed":
+			resource.TotalGuaranteedBefore += change.Amount
+		}
+		switch change.State {
+		case "confirmed":
+			resource.TotalConfirmedAfter += change.Amount
+		case "guaranteed":
+			resource.TotalGuaranteedAfter += change.Amount
+		}
+		project.ByResource[change.ResourceName] = resource
+		req.ByProject[projectID] = project
+	}
+	return req
+}
+
+func buildRequestJSON(req liquid.CommitmentChangeRequest) string {
+	raw, err := json.Marshal(req)
+	if err != nil {
+		panic(err)
+	}
+	return string(raw)
 }

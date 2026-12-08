@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //nolint:unparam // test helper functions have fixed parameters for simplicity
-package api
+package api_test
 
 import (
 	"bytes"
@@ -22,6 +22,7 @@ import (
 	"github.com/cobaltcore-dev/cortex/api/v1alpha1"
 	"github.com/cobaltcore-dev/cortex/internal/knowledge/extractor/plugins/compute"
 	commitments "github.com/cobaltcore-dev/cortex/internal/scheduling/reservations/commitments"
+	commitmentsapi "github.com/cobaltcore-dev/cortex/internal/scheduling/reservations/commitments/api"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/sapcc/go-api-declarations/liquid"
 	. "go.xyrillian.de/gg/option"
@@ -888,9 +889,9 @@ func newCRTestEnv(t *testing.T, tc CommitmentChangeTestCase) *CRTestEnv {
 		noCondition: noCondition,
 	}
 
-	var api *HTTPAPI
+	var api *commitmentsapi.HTTPAPI
 	if tc.CustomConfig != nil {
-		api = NewAPIWithConfig(wrapped, *tc.CustomConfig, nil)
+		api = commitmentsapi.NewAPIWithConfig(wrapped, *tc.CustomConfig, nil)
 	} else {
 		// Default test config: all flavor groups accept RAM commitments via wildcard.
 		cfg := commitments.DefaultAPIConfig()
@@ -901,7 +902,7 @@ func newCRTestEnv(t *testing.T, tc CommitmentChangeTestCase) *CRTestEnv {
 				Instances: commitments.ResourceTypeConfig{HasCapacity: true},
 			},
 		}
-		api = NewAPIWithConfig(wrapped, cfg, nil)
+		api = commitmentsapi.NewAPIWithConfig(wrapped, cfg, nil)
 	}
 	mux := http.NewServeMux()
 	registry := prometheus.NewRegistry()
@@ -1297,38 +1298,5 @@ func (vm *TestVM) ToVM() VM {
 		FlavorExtraSpecs: map[string]string{
 			"quota:hw_version": vm.Flavor.Group,
 		},
-	}
-}
-
-type deletedObjectRecorder struct {
-	client.Client
-	deletedCRs []*v1alpha1.CommittedResource
-}
-
-func (r *deletedObjectRecorder) Delete(ctx context.Context, obj client.Object, opts ...client.DeleteOption) error {
-	if cr, ok := obj.(*v1alpha1.CommittedResource); ok {
-		r.deletedCRs = append(r.deletedCRs, cr.DeepCopy())
-	}
-	return r.Client.Delete(ctx, obj, opts...)
-}
-
-func TestRollbackCR_DeleteSetsAZ(t *testing.T) {
-	scheme := runtime.NewScheme()
-	if err := v1alpha1.AddToScheme(scheme); err != nil {
-		t.Fatalf("failed to add scheme: %v", err)
-	}
-
-	baseClient := fake.NewClientBuilder().WithScheme(scheme).Build()
-	recorder := &deletedObjectRecorder{Client: baseClient}
-
-	snap := crSnapshot{crName: "commitment-abc", az: "eu-de-2b"}
-	rollbackCR(context.Background(), log.Log, recorder, snap)
-
-	if len(recorder.deletedCRs) != 1 {
-		t.Fatalf("expected 1 Delete call, got %d", len(recorder.deletedCRs))
-	}
-	got := recorder.deletedCRs[0].Spec.AvailabilityZone
-	if got != "eu-de-2b" {
-		t.Errorf("Delete called with AZ %q, want %q", got, "eu-de-2b")
 	}
 }

@@ -1,7 +1,7 @@
 // Copyright SAP SE
 // SPDX-License-Identifier: Apache-2.0
 
-package commitments
+package commitments_test
 
 import (
 	"context"
@@ -28,7 +28,7 @@ import (
 //  3. Controller rolls back to AcceptedSpec: original pre-allocated slot preserved intact.
 func TestCRLifecycle_PAYGRollback(t *testing.T) {
 	objects := []client.Object{
-		newTestFlavorKnowledge(),
+		newTestFlavorKnowledge(t),
 		intgHypervisorWithAZ("host-1", "test-az", "vm-payg-rollback"),
 	}
 	env := newIntgEnv(t, objects, intgRejectScheduler, &fakeVMSource{vms: []reservations.VM{{
