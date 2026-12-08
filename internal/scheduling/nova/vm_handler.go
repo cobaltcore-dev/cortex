@@ -16,7 +16,6 @@ import (
 	"github.com/cobaltcore-dev/cortex/internal/scheduling/lib"
 	hv1 "github.com/cobaltcore-dev/openstack-hypervisor-operator/api/v1"
 	vmv1alpha1 "github.com/cobaltcore-dev/vm-operator/api/v1alpha1"
-	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -34,12 +33,12 @@ type VirtualMachineHandler struct {
 }
 
 // Upsert creates or patches the VirtualMachine resource described by the
-// scheduling result and request. Region and AZ are immutable on the CRD and only
-// written on create; mutable fields (cortex spec, labels) are patched on
-// updates. A human-readable explanation of the result and the intent are
-// recorded on the VM's cortex spec. Conditions are owned by the vm-operator and
-// never written here.
-func (h *VirtualMachineHandler) Upsert(ctx context.Context, result compute.PlacementResult, request api.ExternalSchedulerRequest, intent v1alpha1.SchedulingIntent) error {
+// scheduling result and request. Region and AZ are read from schedReq (resolved
+// up front); they are immutable on the CRD and only written on create. Mutable
+// fields (cortex spec, labels) are patched on updates. A human-readable
+// explanation of the result and the intent are recorded on the VM's cortex spec.
+// Conditions are owned by the vm-operator and never written here.
+func (h *VirtualMachineHandler) Upsert(ctx context.Context, result compute.PlacementResult, request api.ExternalSchedulerRequest, schedReq compute.PlacementRequest, intent v1alpha1.SchedulingIntent) error {
 	log := ctrl.LoggerFrom(ctx)
 
 	if result.TargetHost == nil {
@@ -47,42 +46,30 @@ func (h *VirtualMachineHandler) Upsert(ctx context.Context, result compute.Place
 		return nil
 	}
 
+	region, az := schedReq.Region, schedReq.AvailabilityZone
+	if region == "" || az == "" {
+		return fmt.Errorf("missing region or availability zone for virtual machine %q: region=%q az=%q", request.Spec.Data.InstanceUUID, region, az)
+	}
+
 	// The explanation is a VM-creation concern, so it is generated here from the
 	// pipeline result and recorded on the VM's cortex spec.
 	explanation := lib.GenerateExplanation(&result, nil)
 
-	// We derive hierarchical location information (region and az) from the
-	// target host (i.e. the first host in the list). This assumes that all
-	// hosts in the list share the same region and availability zone.
 	targetHost := *result.TargetHost
-	targetHv := &hv1.Hypervisor{}
-	if err := h.Get(ctx, client.ObjectKey{Name: targetHost}, targetHv); err != nil {
-		return fmt.Errorf("failed to get hypervisor %q: %w", targetHost, err)
-	}
-	targetHvRegion, ok := targetHv.Labels[corev1.LabelTopologyRegion]
-	if !ok || targetHvRegion == "" {
-		return fmt.Errorf("hypervisor %q has no %s label", targetHost, corev1.LabelTopologyRegion)
-	}
-	targetHvAZ, ok := targetHv.Labels[corev1.LabelTopologyZone]
-	// Sanity check: the availability zone inside the request should match the
-	// hypervisor's zone if not explicitly set.
-	if !ok || request.Spec.Data.AvailabilityZone != targetHvAZ {
-		return fmt.Errorf("availability zone mismatch for virtual machine %q: request has %q, hypervisor has %q", request.Spec.Data.InstanceUUID, request.Spec.Data.AvailabilityZone, targetHvAZ)
-	}
 
 	// Start building up the virtual machine resource with metadata.
 	vm := &vmv1alpha1.VirtualMachine{}
 	vm.ObjectMeta = metav1.ObjectMeta{
 		Name: request.Spec.Data.InstanceUUID,
 		Labels: map[string]string{
-			vmv1alpha1.LabelRegion: targetHvRegion,
-			vmv1alpha1.LabelAZ:     targetHvAZ,
+			vmv1alpha1.LabelRegion: region,
+			vmv1alpha1.LabelAZ:     az,
 		},
 	}
 
 	// Add hierarchical location information to the virtual machine spec.
-	vm.Spec.Region = targetHvRegion
-	vm.Spec.AZ = targetHvAZ
+	vm.Spec.Region = region
+	vm.Spec.AZ = az
 
 	// Derive the hypervisor type from the flavor extra spec hypervisor type.
 	if hvType, ok := request.Spec.Data.Flavor.

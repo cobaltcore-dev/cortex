@@ -259,6 +259,12 @@ func (passthroughGatherer) MutateWithAllCandidates(context.Context, *compute.Pla
 	return nil
 }
 
+// noopAZResolver leaves the request's region/AZ untouched (these tests seed
+// their own locations and don't exercise resolution).
+type noopAZResolver struct{}
+
+func (noopAZResolver) Resolve(context.Context, *compute.PlacementRequest) error { return nil }
+
 // PipelineConfig defines the filters and weighers for a test pipeline
 type PipelineConfig struct {
 	Name     string
@@ -334,7 +340,7 @@ func NewIntegrationTestServer(t *testing.T, pipelineConfig PipelineConfig, objec
 	// (nil gatheredHosts) so the test's preselected hosts are preserved.
 	scheduler := compute.NewPlacement(controller, passthroughGatherer{})
 	api := nova.NewAPI(nova.HTTPAPIConfig{}, scheduler,
-		&nova.VirtualMachineHandler{Client: k8sClient}, crs.Recorder{Client: k8sClient}, nova.FeatureGates{}, nil)
+		&nova.VirtualMachineHandler{Client: k8sClient}, noopAZResolver{}, crs.Recorder{Client: k8sClient}, nova.FeatureGates{}, nil)
 
 	// Create test server
 	mux := http.NewServeMux()

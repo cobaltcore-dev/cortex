@@ -83,7 +83,7 @@ func TestVirtualMachineHandlerCreate(t *testing.T) {
 	h := &VirtualMachineHandler{Client: fakeClient}
 
 	targetHost := "compute-1"
-	if err := h.Upsert(context.Background(), vmTestResult(&targetHost), vmTestRequest(), api.CreateIntent); err != nil {
+	if err := h.Upsert(context.Background(), vmTestResult(&targetHost), vmTestRequest(), compute.PlacementRequest{Region: "region-1", AvailabilityZone: "az-1"}, api.CreateIntent); err != nil {
 		t.Fatalf("Upsert: %v", err)
 	}
 
@@ -152,7 +152,7 @@ func TestVirtualMachineHandlerUpdate(t *testing.T) {
 	h := &VirtualMachineHandler{Client: fakeClient}
 
 	targetHost := "compute-1"
-	if err := h.Upsert(context.Background(), vmTestResult(&targetHost), vmTestRequest(), api.CreateIntent); err != nil {
+	if err := h.Upsert(context.Background(), vmTestResult(&targetHost), vmTestRequest(), compute.PlacementRequest{Region: "region-1", AvailabilityZone: "az-1"}, api.CreateIntent); err != nil {
 		t.Fatalf("Upsert: %v", err)
 	}
 
@@ -196,7 +196,7 @@ func TestVirtualMachineHandlerUpdateBumpsOnIntentChange(t *testing.T) {
 
 	targetHost := "compute-1"
 	// Same intent: the timestamp must be carried forward unchanged.
-	if err := h.Upsert(context.Background(), vmTestResult(&targetHost), vmTestRequest(), api.CreateIntent); err != nil {
+	if err := h.Upsert(context.Background(), vmTestResult(&targetHost), vmTestRequest(), compute.PlacementRequest{Region: "region-1", AvailabilityZone: "az-1"}, api.CreateIntent); err != nil {
 		t.Fatalf("Upsert same intent: %v", err)
 	}
 	vm := &vmopv1alpha1.VirtualMachine{}
@@ -208,7 +208,7 @@ func TestVirtualMachineHandlerUpdateBumpsOnIntentChange(t *testing.T) {
 	}
 
 	// Changed intent: the timestamp must be bumped.
-	if err := h.Upsert(context.Background(), vmTestResult(&targetHost), vmTestRequest(), api.LiveMigrationIntent); err != nil {
+	if err := h.Upsert(context.Background(), vmTestResult(&targetHost), vmTestRequest(), compute.PlacementRequest{Region: "region-1", AvailabilityZone: "az-1"}, api.LiveMigrationIntent); err != nil {
 		t.Fatalf("Upsert new intent: %v", err)
 	}
 	if err := fakeClient.Get(context.Background(), client.ObjectKey{Name: "vm-uuid-1"}, vm); err != nil {
@@ -224,7 +224,7 @@ func TestVirtualMachineHandlerNoTargetHost(t *testing.T) {
 	fakeClient := fake.NewClientBuilder().WithScheme(scheme).Build()
 	h := &VirtualMachineHandler{Client: fakeClient}
 
-	if err := h.Upsert(context.Background(), vmTestResult(nil), vmTestRequest(), api.CreateIntent); err != nil {
+	if err := h.Upsert(context.Background(), vmTestResult(nil), vmTestRequest(), compute.PlacementRequest{Region: "region-1", AvailabilityZone: "az-1"}, api.CreateIntent); err != nil {
 		t.Fatalf("Upsert with nil target host should be a no-op, got: %v", err)
 	}
 	var vmList vmopv1alpha1.VirtualMachineList
@@ -238,15 +238,12 @@ func TestVirtualMachineHandlerNoTargetHost(t *testing.T) {
 
 func TestVirtualMachineHandlerMissingRegion(t *testing.T) {
 	scheme := vmTestScheme(t)
-	fakeClient := fake.NewClientBuilder().
-		WithScheme(scheme).
-		WithObjects(vmTestHypervisor("")). // no region label
-		Build()
+	fakeClient := fake.NewClientBuilder().WithScheme(scheme).Build()
 	h := &VirtualMachineHandler{Client: fakeClient}
 
 	targetHost := "compute-1"
-	if err := h.Upsert(context.Background(), vmTestResult(&targetHost), vmTestRequest(), api.CreateIntent); err == nil {
-		t.Fatal("expected error for missing region label, got nil")
+	if err := h.Upsert(context.Background(), vmTestResult(&targetHost), vmTestRequest(), compute.PlacementRequest{Region: "", AvailabilityZone: "az-1"}, api.CreateIntent); err == nil {
+		t.Fatal("expected error for empty region, got nil")
 	}
 	vm := &vmopv1alpha1.VirtualMachine{}
 	err := fakeClient.Get(context.Background(), client.ObjectKey{Name: "vm-uuid-1"}, vm)

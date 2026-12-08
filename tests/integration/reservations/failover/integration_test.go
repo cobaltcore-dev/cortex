@@ -48,6 +48,12 @@ func (passthroughGatherer) MutateWithAllCandidates(context.Context, *compute.Pla
 	return nil
 }
 
+// noopAZResolver leaves the request's region/AZ untouched (these tests don't
+// exercise region/AZ resolution).
+type noopAZResolver struct{}
+
+func (noopAZResolver) Resolve(context.Context, *compute.PlacementRequest) error { return nil }
+
 // ============================================================================
 // Integration Tests
 // ============================================================================
@@ -1546,7 +1552,7 @@ func newIntegrationTestEnvWithOptions(t *testing.T, vms []reservations.VM, hyper
 	}
 
 	api := nova.NewAPI(nova.HTTPAPIConfig{}, compute.NewPlacement(novaController, passthroughGatherer{}),
-		nil, crs.Recorder{}, nova.FeatureGates{}, nil)
+		nil, noopAZResolver{}, crs.Recorder{}, nova.FeatureGates{}, nil)
 	mux := http.NewServeMux()
 	mux.HandleFunc("/scheduler/nova/external", api.NovaExternalScheduler)
 	server := httptest.NewServer(mux)

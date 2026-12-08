@@ -92,6 +92,9 @@ type PlacementRequest struct {
 	// AvailabilityZone is the target AZ. Empty means no AZ constraint, so the
 	// correct-AZ filter keeps all hosts.
 	AvailabilityZone string
+	// Region is the target cloud region, filled by the resolver (Nova does not
+	// send it) and used only for VM-resource creation.
+	Region string
 	// NumInstances is the number of instances this request represents. It is a
 	// MULTIPLIER in capacity and bin-pack math, so 0 makes a host look infinitely
 	// free and must not be left unset — the adapter always sets it (Nova sends
