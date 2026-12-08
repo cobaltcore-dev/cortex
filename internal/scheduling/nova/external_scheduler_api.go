@@ -69,6 +69,7 @@ type httpAPI struct {
 	monitor         scheduling.APIMonitor
 	scheduler       runner
 	vmHandler       *VirtualMachineHandler
+	azResolver      AZResolver
 	crRecorder      crs.Recorder
 	featureGates    FeatureGates
 	config          HTTPAPIConfig
@@ -84,6 +85,7 @@ func NewAPI(
 	config HTTPAPIConfig,
 	scheduler *compute.Placement,
 	vmHandler *VirtualMachineHandler,
+	azResolver AZResolver,
 	crRecorder crs.Recorder,
 	featureGates FeatureGates,
 	failoverMatcher FailoverHostMatcher,
@@ -93,6 +95,7 @@ func NewAPI(
 		monitor:         scheduling.NewSchedulerMonitor(),
 		scheduler:       scheduler,
 		vmHandler:       vmHandler,
+		azResolver:      azResolver,
 		crRecorder:      crRecorder,
 		featureGates:    featureGates,
 		config:          config,
@@ -268,8 +271,40 @@ func (httpAPI *httpAPI) NovaExternalScheduler(w http.ResponseWriter, r *http.Req
 
 	ctx := r.Context()
 
+	// Resolve the target region and availability zone up front from the
+	// hypervisor inventory, so VM-resource creation no longer has to infer them
+	// from the winning host candidate (and can be decided even when no host is
+	// found). We only do this where cortex owns the VM CRD: Nova-driven intents
+	// onto KVM with the feature enabled. The resolver picks a zone
+	// deterministically (seeded by the instance UUID) when the request carries
+	// none, so retries of the same VM resolve to the same zone while different
+	// VMs spread evenly across zones.
+	var resolvedRegion, resolvedAZ string
+	if httpAPI.featureGates.VirtualMachineCreation &&
+		slices.Contains(api.NovaIntents, intent) &&
+		requestData.IsKVMRequest() {
+		region, az, resErr := httpAPI.azResolver.Resolve(ctx, requestData.Spec.Data.InstanceUUID, requestData.Spec.Data.AvailabilityZone)
+		if resErr != nil {
+			if httpAPI.featureGates.VirtualMachineCreationMandatory {
+				c.Respond(logger, http.StatusInternalServerError, resErr, "failed to resolve availability zone")
+				return
+			}
+			logger.Error(resErr, "failed to resolve availability zone, continuing with request as-is")
+		} else {
+			resolvedRegion, resolvedAZ = region, az
+			// Constrain placement to the resolved zone only for an initial
+			// placement that didn't request one; otherwise honor exactly what
+			// Nova asked for and use the resolved zone merely to locate the VM.
+			if intent == api.CreateIntent && requestData.Spec.Data.AvailabilityZone == "" {
+				requestData.Spec.Data.AvailabilityZone = az
+				logger.Info("resolved target availability zone for initial placement", "region", region, "availabilityZone", az)
+			}
+		}
+	}
+
 	// Translate the Nova wire request into the typed pipeline request.
 	schedReq := ToSchedulerRequest(requestData, intent, requestData.Pipeline)
+	schedReq.Region = resolvedRegion
 
 	// Side effects run as a single post-hook after the pipeline, under the
 	// scheduler lock. It operates on the Nova wire request (which carries the
@@ -286,7 +321,7 @@ func (httpAPI *httpAPI) NovaExternalScheduler(w http.ResponseWriter, r *http.Req
 		case schedReq.HypervisorFamily != api.HypervisorFamilyKVM:
 			logger.V(1).Info("skipping virtual machine creation, unsupported hypervisor type", "instanceUUID", requestData.Spec.Data.InstanceUUID)
 		default:
-			if upsertErr := httpAPI.vmHandler.Upsert(ctx, result, requestData, intent); upsertErr != nil {
+			if upsertErr := httpAPI.vmHandler.Upsert(ctx, result, requestData, intent, resolvedRegion, resolvedAZ); upsertErr != nil {
 				if httpAPI.featureGates.VirtualMachineCreationMandatory {
 					return fmt.Errorf("failed to upsert virtual machine resource: %w", upsertErr)
 				}

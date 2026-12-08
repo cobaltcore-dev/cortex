@@ -17,6 +17,9 @@ import (
 	"github.com/cobaltcore-dev/cortex/internal/scheduling/compute"
 	scheduling "github.com/cobaltcore-dev/cortex/internal/scheduling/lib"
 	"github.com/cobaltcore-dev/cortex/internal/scheduling/nova/crs"
+	vmopv1alpha1 "github.com/cobaltcore-dev/vm-operator/api/v1alpha1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
 // mockRunner is a test double for the scheduler the HTTP API depends on. runFunc
@@ -63,6 +66,23 @@ type passthroughGatherer struct{}
 
 func (passthroughGatherer) MutateWithAllCandidates(context.Context, *compute.PlacementRequest) error {
 	return nil
+}
+
+// stubAZResolver is a test double for AZResolver returning fixed values and
+// recording the arguments it was called with.
+type stubAZResolver struct {
+	region, az   string
+	err          error
+	gotUUID      string
+	gotRequested string
+	called       bool
+}
+
+func (s *stubAZResolver) Resolve(_ context.Context, instanceUUID, requestedAZ string) (region, az string, err error) {
+	s.called = true
+	s.gotUUID = instanceUUID
+	s.gotRequested = requestedAZ
+	return s.region, s.az, s.err
 }
 
 func TestNewAPI(t *testing.T) {
@@ -927,5 +947,70 @@ func TestHTTPAPI_inferPipelineName(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestNovaExternalScheduler_ResolvesAZForInitialPlacement verifies that a
+// KVM create request without an availability zone has its region/az resolved up
+// front, the resolved zone constrains the pipeline request, and the resolved
+// region/az is written to the VM resource (no host inference).
+func TestNovaExternalScheduler_ResolvesAZForInitialPlacement(t *testing.T) {
+	scheme := vmTestScheme(t)
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&vmopv1alpha1.VirtualMachine{}).
+		Build()
+
+	resolver := &stubAZResolver{region: "region-9", az: "az-9"}
+
+	var gotReq compute.PlacementRequest
+	runner := &mockRunner{runFunc: func(ctx context.Context, req compute.PlacementRequest, post compute.PostHook) (compute.PlacementResult, error) {
+		gotReq = req
+		targetHost := "compute-x"
+		result := compute.PlacementResult{TargetHost: &targetHost, OrderedHosts: []string{targetHost}}
+		if post != nil {
+			if err := post(ctx, req, result); err != nil {
+				return compute.PlacementResult{}, err
+			}
+		}
+		return result, nil
+	}}
+
+	api := &httpAPI{
+		monitor:      scheduling.NewSchedulerMonitor(),
+		scheduler:    runner,
+		vmHandler:    &VirtualMachineHandler{Client: fakeClient},
+		azResolver:   resolver,
+		featureGates: FeatureGates{VirtualMachineCreation: true},
+	}
+
+	reqData := novaapi.ExternalSchedulerRequest{}
+	reqData.Spec.Data.InstanceUUID = "vm-create-1"
+	reqData.Spec.Data.Flavor.Data.ExtraSpecs = map[string]string{"capabilities:hypervisor_type": "QEMU"}
+
+	body, err := json.Marshal(reqData)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	r := httptest.NewRequest(http.MethodPost, "/scheduler/nova/external", bytes.NewReader(body))
+	w := httptest.NewRecorder()
+	api.NovaExternalScheduler(w, r)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body: %s)", w.Code, w.Body.String())
+	}
+	if !resolver.called || resolver.gotUUID != "vm-create-1" || resolver.gotRequested != "" {
+		t.Errorf("resolver called=%v uuid=%q requested=%q", resolver.called, resolver.gotUUID, resolver.gotRequested)
+	}
+	if gotReq.AvailabilityZone != "az-9" || gotReq.Region != "region-9" {
+		t.Errorf("pipeline request az/region = %q/%q, want az-9/region-9", gotReq.AvailabilityZone, gotReq.Region)
+	}
+
+	vm := &vmopv1alpha1.VirtualMachine{}
+	if err := fakeClient.Get(context.Background(), client.ObjectKey{Name: "vm-create-1"}, vm); err != nil {
+		t.Fatalf("get created vm: %v", err)
+	}
+	if vm.Spec.Region != "region-9" || vm.Spec.AZ != "az-9" {
+		t.Errorf("vm region/az = %q/%q, want region-9/az-9", vm.Spec.Region, vm.Spec.AZ)
 	}
 }

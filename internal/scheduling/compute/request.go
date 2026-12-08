@@ -92,6 +92,12 @@ type PlacementRequest struct {
 	// AvailabilityZone is the target AZ. Empty means no AZ constraint, so the
 	// correct-AZ filter keeps all hosts.
 	AvailabilityZone string
+	// Region is the target cloud region. It is not sent by Nova; the Nova
+	// adapter leaves it empty and the HTTP layer resolves it (together with the
+	// AZ) from the hypervisor inventory before the run. No pipeline step filters
+	// on it today; it is carried so VM-resource creation no longer has to infer
+	// the region from the winning host candidate.
+	Region string
 	// NumInstances is the number of instances this request represents. It is a
 	// MULTIPLIER in capacity and bin-pack math, so 0 makes a host look infinitely
 	// free and must not be left unset — the adapter always sets it (Nova sends

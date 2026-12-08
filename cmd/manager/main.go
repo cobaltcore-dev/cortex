@@ -452,6 +452,7 @@ func main() {
 		// directly (no self-directed HTTP).
 		novaScheduler = compute.NewPlacement(filterWeigherController, nova.NewCandidateGatherer(multiclusterClient))
 		vmHandler := &nova.VirtualMachineHandler{Client: multiclusterClient}
+		azResolver := nova.NewAZResolver(multiclusterClient)
 		crRecorder := crs.Recorder{
 			Client:             multiclusterClient,
 			NoHostFoundCounter: noHostFoundCounter,
@@ -467,7 +468,7 @@ func main() {
 			Client:  multiclusterClient,
 			Monitor: failoverHostMatcherMonitor,
 		}
-		nova.NewAPI(novaAPIConfig, novaScheduler, vmHandler, crRecorder, featureGates, failoverMatcher).Init(mux)
+		nova.NewAPI(novaAPIConfig, novaScheduler, vmHandler, azResolver, crRecorder, featureGates, failoverMatcher).Init(mux)
 
 		// Detector pipeline controller setup.
 		novaClient := nova.NewNovaClient()
