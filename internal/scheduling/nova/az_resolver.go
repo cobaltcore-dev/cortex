@@ -11,7 +11,9 @@ import (
 	"sort"
 
 	hv1 "github.com/cobaltcore-dev/openstack-hypervisor-operator/api/v1"
+	vmv1alpha1 "github.com/cobaltcore-dev/vm-operator/api/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -20,11 +22,14 @@ import (
 // host candidate. This lets cortex decide the location up front, even for
 // placements that find no host.
 type AZResolver interface {
-	// Resolve returns the (region, az) for a request. When requestedAZ is set,
-	// it is kept as-is and the region is resolved from a hypervisor in that zone.
-	// When requestedAZ is empty, an az is picked deterministically from the
-	// available zones, seeded by instanceUUID so retries of the same VM land in
-	// the same az while different VMs spread evenly across zones.
+	// Resolve returns the (region, az) for a request, in precedence order:
+	//   1. If a VirtualMachine already exists for instanceUUID, its immutable
+	//      region/az are reused, so retries and later intents (migration,
+	//      resize, evacuate) stay in the VM's original zone.
+	//   2. Else if requestedAZ is set, it is kept and its region resolved from
+	//      the hypervisor inventory.
+	//   3. Else an az is picked deterministically from the available zones,
+	//      seeded by instanceUUID, so different VMs spread evenly across zones.
 	Resolve(ctx context.Context, instanceUUID, requestedAZ string) (region, az string, err error)
 }
 
@@ -38,10 +43,26 @@ func NewAZResolver(c client.Client) AZResolver {
 	return &azResolver{Client: c}
 }
 
-// Resolve implements AZResolver. It reads the zone/region topology labels from
-// the hypervisor inventory and either validates the requested zone or picks one
-// deterministically from the available zones.
+// Resolve implements AZResolver.
 func (r *azResolver) Resolve(ctx context.Context, instanceUUID, requestedAZ string) (region, az string, err error) {
+	// An already-placed VM carries its region/az on the CRD, where they are
+	// immutable. Reuse them so retries (and later intents) stay in the VM's
+	// original zone, regardless of what the request carries or whether the zone
+	// set has since changed.
+	if instanceUUID != "" {
+		existing := &vmv1alpha1.VirtualMachine{}
+		switch err := r.Get(ctx, client.ObjectKey{Name: instanceUUID}, existing); {
+		case err == nil:
+			if existing.Spec.Region != "" && existing.Spec.AZ != "" {
+				return existing.Spec.Region, existing.Spec.AZ, nil
+			}
+		case apierrors.IsNotFound(err):
+			// Not placed yet: resolve a fresh location below.
+		default:
+			return "", "", fmt.Errorf("failed to get virtual machine %q: %w", instanceUUID, err)
+		}
+	}
+
 	hvs := &hv1.HypervisorList{}
 	if err := r.List(ctx, hvs); err != nil {
 		return "", "", fmt.Errorf("failed to list hypervisors: %w", err)

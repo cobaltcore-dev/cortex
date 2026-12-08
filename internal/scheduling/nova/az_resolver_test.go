@@ -9,20 +9,16 @@ import (
 	"testing"
 
 	hv1 "github.com/cobaltcore-dev/openstack-hypervisor-operator/api/v1"
+	vmv1alpha1 "github.com/cobaltcore-dev/vm-operator/api/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
-func azTestResolver(t *testing.T, hvs ...client.Object) AZResolver {
+func azTestResolver(t *testing.T, objs ...client.Object) AZResolver {
 	t.Helper()
-	scheme := runtime.NewScheme()
-	if err := hv1.AddToScheme(scheme); err != nil {
-		t.Fatalf("AddToScheme hv1: %v", err)
-	}
-	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(hvs...).Build()
+	c := fake.NewClientBuilder().WithScheme(vmTestScheme(t)).WithObjects(objs...).Build()
 	return NewAZResolver(c)
 }
 
@@ -48,6 +44,27 @@ func TestAZResolverRequestedZone(t *testing.T) {
 	}
 	if region != "region-1" || az != "az-b" {
 		t.Errorf("got region/az %q/%q, want region-1/az-b", region, az)
+	}
+}
+
+func TestAZResolverExistingVMWins(t *testing.T) {
+	existing := &vmv1alpha1.VirtualMachine{
+		ObjectMeta: metav1.ObjectMeta{Name: "vm-1"},
+		Spec:       vmv1alpha1.VMSpec{Region: "region-stored", AZ: "az-stored"},
+	}
+	// The hypervisor inventory offers only other zones; the stored location must
+	// win regardless, and even when the request carries a different az.
+	r := azTestResolver(t,
+		existing,
+		azTestHypervisor("hv-a", "region-1", "az-a"),
+		azTestHypervisor("hv-b", "region-1", "az-b"),
+	)
+	region, az, err := r.Resolve(context.Background(), "vm-1", "az-a")
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	if region != "region-stored" || az != "az-stored" {
+		t.Errorf("got region/az %q/%q, want region-stored/az-stored", region, az)
 	}
 }
 
