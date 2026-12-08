@@ -37,6 +37,13 @@ The following rule governs code contributions:
 * Contributions must be licensed under the [Apache 2.0 License](./LICENSE)
 * Due to legal reasons, contributors will be asked to accept a Developer Certificate of Origin (DCO) when they create the first pull request to this project. This happens in an automated fashion during the submission process. SAP uses [the standard DCO text of the Linux Foundation](https://developercertificate.org/).
 
+## Testing
+
+Keep unit and component tests beside their implementation. Cross-package workflow
+tests belong in [`tests/integration`](tests/integration/README.md).
+Use `make test` for all tests, `make test-unit` for colocated tests, and
+`make test-integration` for workflow suites.
+
 ## Issues and Planning
 
 * We use GitHub issues to track bugs and enhancement requests.

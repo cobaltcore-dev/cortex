@@ -1,7 +1,7 @@
 // Copyright SAP SE
 // SPDX-License-Identifier: Apache-2.0
 
-package commitments
+package commitments_test
 
 // Integration tests for the committed-resource lifecycle.
 //
@@ -27,15 +27,18 @@ import (
 
 	schedulerdelegationapi "github.com/cobaltcore-dev/cortex/api/external/nova"
 	"github.com/cobaltcore-dev/cortex/api/v1alpha1"
+	knowledge "github.com/cobaltcore-dev/cortex/internal/knowledge/extractor/plugins/compute"
 	sched "github.com/cobaltcore-dev/cortex/internal/scheduling/compute"
 	"github.com/cobaltcore-dev/cortex/internal/scheduling/lib"
 	"github.com/cobaltcore-dev/cortex/internal/scheduling/reservations"
+	"github.com/cobaltcore-dev/cortex/internal/scheduling/reservations/commitments"
 	"github.com/cobaltcore-dev/cortex/pkg/capacity"
 	hv1 "github.com/cobaltcore-dev/openstack-hypervisor-operator/api/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -353,7 +356,7 @@ func runCRIntegrationTestCase(t *testing.T, tc CRIntegrationTestCase) {
 		schedulerFn = intgRejectScheduler
 	}
 
-	objects := []client.Object{newTestFlavorKnowledge()}
+	objects := []client.Object{newTestFlavorKnowledge(t)}
 	for _, hv := range tc.Hypervisors {
 		objects = append(objects, hv)
 	}
@@ -403,10 +406,17 @@ func runCRIntegrationTestCase(t *testing.T, tc CRIntegrationTestCase) {
 
 type intgEnv struct {
 	k8sClient     client.Client
-	crController  *CommittedResourceController
-	resController *CommitmentReservationController
-	hvController  *HostOversubscriptionController
+	crController  *commitments.CommittedResourceController
+	resController *commitments.CommitmentReservationController
+	hvController  *commitments.HostOversubscriptionController
 }
+
+// Field paths must match the indexes used by the commitments controllers.
+const (
+	idxReservationByCommitmentUUID   = "spec.committedResourceReservation.commitmentUUID"
+	idxCommittedResourceByUUID       = "spec.commitmentUUID"
+	idxReservationByAllocationVMUUID = "status.committedResourceReservation.allocation"
+)
 
 // intgSchedulerFn models a scheduler run: given the request it returns the ordered
 // hosts (an empty list models NoHostsFound). It replaces the former httptest mock
@@ -486,22 +496,22 @@ func newIntgEnv(t *testing.T, initialObjects []client.Object, schedulerFn intgSc
 		}).
 		Build()
 
-	crCtrl := &CommittedResourceController{
+	crCtrl := &commitments.CommittedResourceController{
 		Client: k8sClient,
 		Scheme: scheme,
-		Conf: CommittedResourceControllerConfig{
+		Conf: commitments.CommittedResourceControllerConfig{
 			RequeueIntervalRetry:    metav1.Duration{Duration: 5 * time.Minute},
 			EnablePaygPreAllocation: vmSource != nil,
 		},
 		VMSource: vmSource,
 	}
-	monitor := NewReservationControllerMonitor()
-	resCtrl := &CommitmentReservationController{
+	monitor := commitments.NewReservationControllerMonitor()
+	resCtrl := &commitments.CommitmentReservationController{
 		Client:    k8sClient,
 		Scheme:    scheme,
 		Scheduler: newIntgScheduler(schedulerFn),
 		VMSource:  vmSource,
-		Conf: ReservationControllerConfig{
+		Conf: commitments.ReservationControllerConfig{
 			RequeueIntervalActive:                     metav1.Duration{Duration: 5 * time.Minute},
 			EnableOversubscriptionCheck:               true,
 			EnableOversubscriptionReservationEviction: true,
@@ -510,7 +520,7 @@ func newIntgEnv(t *testing.T, initialObjects []client.Object, schedulerFn intgSc
 	if err := resCtrl.Init(context.Background(), resCtrl.Conf); err != nil {
 		t.Fatalf("resCtrl.Init: %v", err)
 	}
-	hvCtrl := &HostOversubscriptionController{
+	hvCtrl := &commitments.HostOversubscriptionController{
 		Client:  k8sClient,
 		Monitor: &monitor,
 		Conf:    resCtrl.Conf,
@@ -522,7 +532,7 @@ func (e *intgEnv) close() {}
 
 func newDefaultIntgEnv(t *testing.T) *intgEnv {
 	t.Helper()
-	objects := []client.Object{newTestFlavorKnowledge(), intgHypervisor("host-1")}
+	objects := []client.Object{newTestFlavorKnowledge(t), intgHypervisor("host-1")}
 	return newIntgEnv(t, objects, intgAcceptScheduler, nil)
 }
 
@@ -545,12 +555,14 @@ func (e *intgEnv) reconcileReservation(t *testing.T, resName string) {
 	}
 }
 
-func (e *intgEnv) reconcileHV(t *testing.T, host string) {
+func (e *intgEnv) reconcileHV(t *testing.T, host string) ctrl.Result {
 	t.Helper()
 	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: host}}
-	if _, err := e.hvController.Reconcile(context.Background(), req); err != nil {
+	result, err := e.hvController.Reconcile(context.Background(), req)
+	if err != nil {
 		t.Fatalf("HV reconcile %s: %v", host, err)
 	}
+	return result
 }
 
 func (e *intgEnv) listChildReservations(t *testing.T, crName string) []v1alpha1.Reservation {
@@ -1032,7 +1044,7 @@ func TestCRLifecycle(t *testing.T) {
 	})
 
 	t.Run("AllowRejection=false: stays Reserving when scheduler rejects", func(t *testing.T) {
-		env := newIntgEnv(t, []client.Object{newTestFlavorKnowledge(), intgHypervisor("host-1")}, intgRejectScheduler, nil)
+		env := newIntgEnv(t, []client.Object{newTestFlavorKnowledge(t), intgHypervisor("host-1")}, intgRejectScheduler, nil)
 		defer env.close()
 
 		cr := newTestCommittedResource("my-cr", v1alpha1.CommitmentStatusConfirmed)
@@ -1140,7 +1152,7 @@ func TestCRLifecycle(t *testing.T) {
 
 	t.Run("resize failure: rolls back to AcceptedSpec, prior slot preserved", func(t *testing.T) {
 		// Scheduler: accepts the first placement call (initial 4 GiB slot), rejects all subsequent.
-		objects := []client.Object{newTestFlavorKnowledge(), intgHypervisor("host-1")}
+		objects := []client.Object{newTestFlavorKnowledge(t), intgHypervisor("host-1")}
 		env := newIntgEnv(t, objects, intgAcceptFirstScheduler(1), nil)
 		defer env.close()
 
@@ -1205,7 +1217,7 @@ func TestCRLifecycle(t *testing.T) {
 		// Scheduler rejects the first 2 calls (one per reservation controller reconcile pair),
 		// then accepts all subsequent. AllowRejection=false means the CR controller retries rather
 		// than rejecting, so the CR must eventually reach Accepted once the scheduler cooperates.
-		objects := []client.Object{newTestFlavorKnowledge(), intgHypervisor("host-1")}
+		objects := []client.Object{newTestFlavorKnowledge(t), intgHypervisor("host-1")}
 		env := newIntgEnv(t, objects, intgRejectFirstScheduler(2), nil)
 		defer env.close()
 
@@ -1260,7 +1272,7 @@ func TestCRScheduling_SetsReserveForCommittedResourceIntent(t *testing.T) {
 		return sched.PlacementResult{OrderedHosts: []string{"host-1"}}
 	}
 
-	env := newIntgEnv(t, []client.Object{newTestFlavorKnowledge(), intgHypervisor("host-1")}, captureScheduler, nil)
+	env := newIntgEnv(t, []client.Object{newTestFlavorKnowledge(t), intgHypervisor("host-1")}, captureScheduler, nil)
 	defer env.close()
 
 	cr := intgCR("test-cr", "commit-uuid-1", v1alpha1.CommitmentStatusConfirmed)
@@ -1352,23 +1364,20 @@ func TestCROversubscriptionRemediation(t *testing.T) {
 		schedulerCalls.Add(1)
 		return intgRejectScheduler(req) // reject so evicted slots don't land back on host-1
 	}
-	env := newIntgEnv(t, append(objects, newTestFlavorKnowledge()), schedulerFn, nil)
+	env := newIntgEnv(t, append(objects, newTestFlavorKnowledge(t)), schedulerFn, nil)
 	defer env.close()
 
-	// Reconcile host-1 — triggers oversubscription detection (firstSeen set).
-	env.reconcileHV(t, "host-1")
-	if _, detected := env.hvController.firstSeen["host-1"]; !detected {
+	// Reconcile host-1 to start the oversubscription grace period.
+	if result := env.reconcileHV(t, "host-1"); result.RequeueAfter <= 0 {
 		t.Fatal("expected oversubscription to be detected after first reconcile")
 	}
 
-	// Drive remediation: fast-forward grace period and reset rate limit each cycle.
+	// Shorten the configured intervals instead of mutating private controller state.
+	env.hvController.Conf.OversubscriptionGracePeriod = metav1.Duration{Duration: time.Nanosecond}
+	env.hvController.Conf.OversubscriptionMinCheckInterval = metav1.Duration{Duration: time.Nanosecond}
 	resolved := false
 	for range 25 {
-		env.hvController.firstSeen["host-1"] = time.Now().Add(-3 * time.Minute)
-		env.hvController.lastCheck["host-1"] = time.Time{}
-		env.reconcileHV(t, "host-1")
-
-		if _, still := env.hvController.firstSeen["host-1"]; !still {
+		if result := env.reconcileHV(t, "host-1"); result.RequeueAfter == 0 {
 			resolved = true
 			break
 		}
@@ -1415,4 +1424,95 @@ func TestCROversubscriptionRemediation(t *testing.T) {
 	if schedulerCalls.Load() <= callsBefore {
 		t.Error("expected evicted slot to trigger a scheduler call on next reconcile")
 	}
+}
+
+func newTestCommittedResource(name string, state v1alpha1.CommitmentStatus) *v1alpha1.CommittedResource {
+	return &v1alpha1.CommittedResource{
+		ObjectMeta: metav1.ObjectMeta{Name: name},
+		Spec: v1alpha1.CommittedResourceSpec{
+			CommitmentUUID:   "test-uuid-1234",
+			FlavorGroupName:  "test-group",
+			ResourceType:     v1alpha1.CommittedResourceTypeMemory,
+			Amount:           resource.MustParse("4Gi"),
+			AvailabilityZone: "test-az",
+			ProjectID:        "test-project",
+			DomainID:         "test-domain",
+			State:            state,
+		},
+	}
+}
+
+func newTestFlavorKnowledge(t *testing.T) *v1alpha1.Knowledge {
+	t.Helper()
+	raw, err := v1alpha1.BoxFeatureList([]knowledge.FlavorGroupFeature{{
+		Name: "test-group",
+		Flavors: []knowledge.FlavorInGroup{{
+			Name: "test-flavor", MemoryMB: 4096, VCPUs: 2, ExtraSpecs: map[string]string{},
+		}},
+	}})
+	if err != nil {
+		t.Fatalf("box flavor groups: %v", err)
+	}
+	return &v1alpha1.Knowledge{
+		ObjectMeta: metav1.ObjectMeta{Name: "flavor-groups"},
+		Spec: v1alpha1.KnowledgeSpec{
+			SchedulingDomain: v1alpha1.SchedulingDomainNova,
+			Extractor:        v1alpha1.KnowledgeExtractorSpec{Name: "flavor_groups"},
+		},
+		Status: v1alpha1.KnowledgeStatus{
+			Raw: raw, RawLength: 1,
+			Conditions: []metav1.Condition{{Type: v1alpha1.KnowledgeConditionReady, Status: metav1.ConditionTrue, Reason: "Ready"}},
+		},
+	}
+}
+
+func newCRTestScheme(t *testing.T) *runtime.Scheme {
+	t.Helper()
+	scheme := runtime.NewScheme()
+	if err := v1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatalf("add v1alpha1 scheme: %v", err)
+	}
+	if err := hv1.AddToScheme(scheme); err != nil {
+		t.Fatalf("add hypervisor scheme: %v", err)
+	}
+	return scheme
+}
+
+type fakeGatherer struct{}
+
+func (fakeGatherer) MutateWithAllCandidates(context.Context, *sched.PlacementRequest) error {
+	return nil
+}
+
+type fakeVMSource struct {
+	vms []reservations.VM
+}
+
+func (f *fakeVMSource) ListVMs(context.Context) ([]reservations.VM, error) {
+	return f.vms, nil
+}
+
+func (f *fakeVMSource) ListVMsByProject(context.Context, string) ([]reservations.VM, error) {
+	return f.vms, nil
+}
+
+func (f *fakeVMSource) ListVMsOnHypervisors(context.Context, *hv1.HypervisorList, bool) ([]reservations.VM, error) {
+	return f.vms, nil
+}
+
+func (f *fakeVMSource) GetVM(_ context.Context, uuid string) (*reservations.VM, error) {
+	for i := range f.vms {
+		if f.vms[i].UUID == uuid {
+			return &f.vms[i], nil
+		}
+	}
+	return nil, nil
+}
+
+func (f *fakeVMSource) IsServerActive(context.Context, string) (bool, error) {
+	return false, nil
+}
+
+func (f *fakeVMSource) GetDeletedVMInfo(context.Context, string) (*reservations.DeletedVMInfo, error) {
+	return nil, nil
 }
