@@ -94,9 +94,16 @@ func (c *Client) InitFromConf(ctx context.Context, mgr ctrl.Manager, conf Client
 	// Validate the declared owner hierarchies against the configured routing
 	// before wiring up any clusters, so a cross-cluster owner-reference conflict
 	// fails startup loudly instead of silently breaking garbage collection.
-	if err := validateOwnerHierarchies(conf, func(s string) bool {
-		_, ok := gvksByConfStr[s]
-		return ok
+	if err := validateOwnerHierarchies(conf, func(s string) (isList, ok bool) {
+		gvk, ok := gvksByConfStr[s]
+		if !ok {
+			return false, false
+		}
+		obj, err := c.HomeScheme.New(gvk)
+		if err != nil {
+			return false, false
+		}
+		return meta.IsListType(obj), true
 	}); err != nil {
 		return err
 	}

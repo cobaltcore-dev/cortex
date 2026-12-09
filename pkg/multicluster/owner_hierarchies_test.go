@@ -8,9 +8,10 @@ import (
 	"testing"
 )
 
-// allKnown is a knownGVK func that treats every GVK as registered, so tests can
-// focus on the routing/hierarchy logic rather than scheme registration.
-func allKnown(string) bool { return true }
+// allObjects is a resolveGVK func that treats every GVK as a registered object
+// kind, so tests can focus on the routing/hierarchy logic rather than scheme
+// registration.
+func allObjects(string) (isList, ok bool) { return false, true }
 
 func TestValidateOwnerHierarchies(t *testing.T) {
 	remoteA := RemoteConfig{Host: "https://a:6443", Labels: map[string]string{"availabilityZone": "az-a"}}
@@ -22,13 +23,14 @@ func TestValidateOwnerHierarchies(t *testing.T) {
 		vm    = "cobaltcore.cloud/v1alpha1/VirtualMachine"
 		hv    = "kvm.cloud.sap/v1/Hypervisor"
 		resLs = "cortex.cloud/v1alpha1/ReservationList"
+		migLs = "cortex.cloud/v1alpha1/MigrationList"
 	)
 
 	tests := []struct {
-		name     string
-		conf     ClientConfig
-		knownGVK func(string) bool
-		wantErr  string // substring; empty means no error expected
+		name       string
+		conf       ClientConfig
+		resolveGVK func(string) (isList, ok bool)
+		wantErr    string // substring; empty means no error expected
 	}{
 		{
 			name: "valid home only",
@@ -154,7 +156,15 @@ func TestValidateOwnerHierarchies(t *testing.T) {
 				APIServers:       APIServersConfig{Home: HomeConfig{GVKs: []string{resLs, cr}}},
 				OwnerHierarchies: []OwnerHierarchy{{GVK: resLs, OwnedBy: []string{cr}}},
 			},
-			wantErr: "must be an object kind",
+			resolveGVK: func(s string) (isList, ok bool) { return s == resLs, true },
+			wantErr:    "must be an object kind",
+		},
+		{
+			name: "object kind with list suffix accepted",
+			conf: ClientConfig{
+				APIServers:       APIServersConfig{Home: HomeConfig{GVKs: []string{migLs, cr}}},
+				OwnerHierarchies: []OwnerHierarchy{{GVK: migLs, OwnedBy: []string{cr}}},
+			},
 		},
 		{
 			name: "list companion routing mismatch",
@@ -174,8 +184,8 @@ func TestValidateOwnerHierarchies(t *testing.T) {
 				APIServers:       APIServersConfig{Home: HomeConfig{GVKs: []string{res, cr}}},
 				OwnerHierarchies: []OwnerHierarchy{{GVK: res, OwnedBy: []string{cr}}},
 			},
-			knownGVK: func(s string) bool { return s != res },
-			wantErr:  "not registered in the home scheme",
+			resolveGVK: func(s string) (isList, ok bool) { return false, s != res },
+			wantErr:    "not registered in the home scheme",
 		},
 		{
 			name: "no hierarchies is valid",
@@ -185,11 +195,11 @@ func TestValidateOwnerHierarchies(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			known := tt.knownGVK
-			if known == nil {
-				known = allKnown
+			resolve := tt.resolveGVK
+			if resolve == nil {
+				resolve = allObjects
 			}
-			err := validateOwnerHierarchies(tt.conf, known)
+			err := validateOwnerHierarchies(tt.conf, resolve)
 			if tt.wantErr == "" {
 				if err != nil {
 					t.Fatalf("expected no error, got %v", err)

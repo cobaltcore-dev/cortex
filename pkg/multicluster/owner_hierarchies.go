@@ -15,10 +15,11 @@ import (
 // cluster(s) as all of its owners. Kubernetes garbage collection does not honour
 // cross-cluster owner references, so a dependent and its owners must share an
 // identical routing topology: the same home fallback and the same set of remote
-// apiservers (by host and routing labels). knownGVK reports whether a formatted
-// GVK string is registered in the home scheme, mirroring the home/remote GVK
-// checks InitFromConf applies elsewhere.
-func validateOwnerHierarchies(conf ClientConfig, knownGVK func(string) bool) error {
+// apiservers (by host and routing labels). resolveGVK reports whether a
+// formatted GVK string is registered in the home scheme (mirroring the
+// home/remote GVK checks InitFromConf applies elsewhere) and whether it is a
+// list kind according to the scheme.
+func validateOwnerHierarchies(conf ClientConfig, resolveGVK func(string) (isList, ok bool)) error {
 	seen := make(map[string]bool, len(conf.OwnerHierarchies))
 	for _, h := range conf.OwnerHierarchies {
 		dep := h.GVK
@@ -32,11 +33,12 @@ func validateOwnerHierarchies(conf ClientConfig, knownGVK func(string) bool) err
 		if len(h.OwnedBy) == 0 {
 			return fmt.Errorf("owner hierarchy for gvk %s has no ownedBy entries", dep)
 		}
-		if strings.HasSuffix(dep, "List") {
-			return fmt.Errorf("owner hierarchy gvk %s must be an object kind, not a list kind", dep)
-		}
-		if !knownGVK(dep) {
+		isList, ok := resolveGVK(dep)
+		if !ok {
 			return fmt.Errorf("owner hierarchy gvk %s is not registered in the home scheme", dep)
+		}
+		if isList {
+			return fmt.Errorf("owner hierarchy gvk %s must be an object kind, not a list kind", dep)
 		}
 		depTopo := topologyForGVK(conf, dep)
 		if depTopo.empty() {
@@ -57,11 +59,12 @@ func validateOwnerHierarchies(conf ClientConfig, knownGVK func(string) bool) err
 				return fmt.Errorf("owner hierarchy for gvk %s lists owner %s more than once", dep, owner)
 			}
 			ownerSeen[owner] = true
-			if strings.HasSuffix(owner, "List") {
-				return fmt.Errorf("owner %s of gvk %s must be an object kind, not a list kind", owner, dep)
-			}
-			if !knownGVK(owner) {
+			isList, ok := resolveGVK(owner)
+			if !ok {
 				return fmt.Errorf("owner %s of gvk %s is not registered in the home scheme", owner, dep)
+			}
+			if isList {
+				return fmt.Errorf("owner %s of gvk %s must be an object kind, not a list kind", owner, dep)
 			}
 			ownerTopo := topologyForGVK(conf, owner)
 			if ownerTopo.empty() {
