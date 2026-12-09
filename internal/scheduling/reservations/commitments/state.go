@@ -310,7 +310,7 @@ func FromReservations(reservations []v1alpha1.Reservation) (*CommitmentState, er
 	}
 
 	state := &CommitmentState{
-		CommitmentUUID:   extractCommitmentUUID(first.Name),
+		CommitmentUUID:   first.Spec.CommittedResourceReservation.CommitmentUUID,
 		ProjectID:        first.Spec.CommittedResourceReservation.ProjectID,
 		DomainID:         first.Spec.CommittedResourceReservation.DomainID,
 		FlavorGroupName:  first.Spec.CommittedResourceReservation.ResourceGroup,
@@ -331,7 +331,7 @@ func FromReservations(reservations []v1alpha1.Reservation) (*CommitmentState, er
 			return nil, errors.New("unexpected reservation type of reservation " + res.Name)
 		}
 		// check if it belongs to the same commitment
-		if extractCommitmentUUID(res.Name) != state.CommitmentUUID {
+		if res.Spec.CommittedResourceReservation.CommitmentUUID != state.CommitmentUUID {
 			return nil, errors.New("reservation " + res.Name + " does not belong to commitment " + state.CommitmentUUID)
 		}
 		// check flavor group consistency, ignore if not matching to repair corrupted state in k8s

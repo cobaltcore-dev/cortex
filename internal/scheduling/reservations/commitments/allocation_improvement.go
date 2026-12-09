@@ -34,7 +34,6 @@ type slotImprovementPass struct {
 	// Pre-sorted slot buckets
 	partialSlots []v1alpha1.Reservation // sorted by remaining memory desc
 	emptySlots   []v1alpha1.Reservation // sorted by spec memory desc
-	allSlots     []v1alpha1.Reservation // full slot list (all three categories); used by phase 3 for GetNextSlotIndex
 
 	updatedSlotsAllocationResources map[string]resource.Quantity // slot ID → added allocated primary (memory) resources
 	logger                          logr.Logger
@@ -141,7 +140,6 @@ func improveSlotAllocations(
 		scheme:                          scheme,
 		flavorGroup:                     flavorGroup,
 		candidatesByHV:                  candidateIndex,
-		allSlots:                        slotList.Items,
 		partialSlots:                    partialSlots,
 		emptySlots:                      emptySlots,
 		updatedSlotsAllocationResources: make(map[string]resource.Quantity),
@@ -343,9 +341,6 @@ func (p *slotImprovementPass) runPhase3GlobalRemapping(ctx context.Context) erro
 		return fmt.Errorf("phase 3: build commitment state: %w", err)
 	}
 
-	// All slots the pass knows about, used for unique slot index generation.
-	allSlots := append([]v1alpha1.Reservation(nil), p.allSlots...)
-
 	for _, slot := range strandedSlots {
 		if len(allCandidates) == 0 {
 			break
@@ -374,8 +369,7 @@ func (p *slotImprovementPass) runPhase3GlobalRemapping(ctx context.Context) erro
 			continue
 		}
 
-		slotIndex := GetNextSlotIndex(allSlots)
-		newSlot, err := newPaygReservation(state, slotIndex, chosen, committedMB, chosen.RemainingCPUCores(), p.flavorGroup, "improvement-pass", p.cr, p.scheme)
+		newSlot, err := newPaygReservation(state, chosen, committedMB, chosen.RemainingCPUCores(), p.flavorGroup, "improvement-pass", p.cr, p.scheme)
 		if err != nil {
 			p.logger.Error(err, "phase 3: failed to build replacement slot", "slot", slot.Name)
 			continue
@@ -385,8 +379,6 @@ func (p *slotImprovementPass) runPhase3GlobalRemapping(ctx context.Context) erro
 			continue
 		}
 
-		// Track new slot so GetNextSlotIndex won't reuse its index.
-		allSlots = append(allSlots, *newSlot)
 		p.updatedSlotsAllocationResources[newSlot.Name] = mbToQuantity(committedMB)
 		cpuQty := newSlot.Spec.Resources[hv1.ResourceCPU]
 		committedCPU := cpuQty.Value()

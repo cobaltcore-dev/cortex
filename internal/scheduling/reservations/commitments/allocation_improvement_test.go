@@ -168,6 +168,7 @@ type phaseWant struct {
 	// Phase 3: slot names that must still exist after the run.
 	survivingSlots []string
 	// Phase 3: new slot name → expected AnnotationCandidateAllocation VMID.
+	// Key is the expected annotation VMID; value is the expected GenerateName prefix.
 	newSlots map[string]string
 }
 
@@ -175,9 +176,7 @@ type phaseWant struct {
 // It registers all slots in the fake client, constructs a slotImprovementPass, invokes
 // runPhase, and then checks all assertions declared in want.
 //
-// partialSlots are used as both p.partialSlots and as the "index anchor" contribution to
-// p.allSlots (used by Phase 3 for GetNextSlotIndex). emptySlots are used as p.emptySlots
-// and also contribute to p.allSlots.
+// partialSlots are used as p.partialSlots. emptySlots are used as p.emptySlots.
 //
 // updatedBefore pre-populates updatedSlotsAllocationResources before the phase runs,
 // simulating slots already committed by an earlier phase.
@@ -213,9 +212,6 @@ func runSlotPhaseTest(
 		eSlots[i] = *s
 	}
 
-	// allSlots = union of partialSlots + emptySlots; phase 3 uses this for GetNextSlotIndex.
-	allSlots := append(append([]v1alpha1.Reservation(nil), pSlots...), eSlots...)
-
 	// Build candidate index (nil when candidates is nil — tests nil guard).
 	var idx map[string]map[string]PAYGCandidate
 	if candidates != nil {
@@ -236,7 +232,6 @@ func runSlotPhaseTest(
 		candidatesByHV:                  idx,
 		partialSlots:                    pSlots,
 		emptySlots:                      eSlots,
-		allSlots:                        allSlots,
 		updatedSlotsAllocationResources: updated,
 		logger:                          logr.Discard(),
 	}
@@ -313,16 +308,42 @@ func runSlotPhaseTest(
 		}
 	}
 
-	// Phase 3 new-slot annotation checks.
-	for newName, wantVM := range want.newSlots {
-		var res v1alpha1.Reservation
-		if err := k8sClient.Get(context.Background(), client.ObjectKey{Name: newName}, &res); err != nil {
-			t.Errorf("new slot %q was not created: %v", newName, err)
-			continue
+	// Phase 3 new-slot checks: list all reservations, find slots not in the pre-registered set,
+	// verify each has the expected GenerateName prefix and annotation.
+	if want.newSlots != nil {
+		preExisting := make(map[string]bool)
+		for _, s := range partialSlots {
+			preExisting[s.Name] = true
 		}
-		got := res.Annotations[v1alpha1.AnnotationCandidateAllocation]
-		if got != wantVM {
-			t.Errorf("new slot %q: want annotation %q, got %q", newName, wantVM, got)
+		for _, s := range emptySlots {
+			preExisting[s.Name] = true
+		}
+
+		var allRes v1alpha1.ReservationList
+		if err := k8sClient.List(context.Background(), &allRes); err != nil {
+			t.Fatalf("list reservations for new-slot check: %v", err)
+		}
+		// Build map: vmID annotation → GenerateName for new (non-pre-existing) slots.
+		found := make(map[string]string)
+		for _, res := range allRes.Items {
+			if preExisting[res.Name] {
+				continue
+			}
+			vmID := res.Annotations[v1alpha1.AnnotationCandidateAllocation]
+			found[vmID] = res.GenerateName
+		}
+		for wantVMID, wantGenName := range want.newSlots {
+			gotGenName, ok := found[wantVMID]
+			if !ok {
+				t.Errorf("expected new slot for vm %q was not created", wantVMID)
+				continue
+			}
+			if gotGenName != wantGenName {
+				t.Errorf("new slot for vm %q: want GenerateName %q, got %q", wantVMID, wantGenName, gotGenName)
+			}
+		}
+		if len(found) != len(want.newSlots) {
+			t.Errorf("new slots: got %d, want %d", len(found), len(want.newSlots))
 		}
 	}
 }
@@ -732,8 +753,7 @@ func TestRunPhase3GlobalRemapping(t *testing.T) {
 		// updatedBefore marks which emptySlots phase 2 already annotated.
 		updatedBefore map[string]resource.Quantity
 		candidates    []PAYGCandidate
-		// partialSlots contributes to p.allSlots (used by phase 3 for GetNextSlotIndex).
-		// Also used to inject named slots that anchor the index sequence.
+		// partialSlots are also used to inject named slots for phase-specific setup.
 		partialSlots []*v1alpha1.Reservation
 
 		want phaseWant
@@ -773,8 +793,8 @@ func TestRunPhase3GlobalRemapping(t *testing.T) {
 			},
 			want: phaseWant{
 				deletedSlots: []string{"slot-stranded"},
-				// new slot: namePrefix="commitment-test-commit-uuid-", index=0 (no parsable index in "slot-stranded")
-				newSlots:    map[string]string{"commitment-test-commit-uuid-0": "vm-a"},
+				// new slot: generateName prefix "commitment-test-commit-uuid-", annotation points to vm-a
+				newSlots:    map[string]string{"vm-a": "commitment-test-commit-uuid-"},
 				remainingMB: map[string]uint64{"live-host/vm-a": 0},
 			},
 		},
@@ -791,7 +811,7 @@ func TestRunPhase3GlobalRemapping(t *testing.T) {
 			},
 			want: phaseWant{
 				deletedSlots: []string{"slot-stranded"},
-				newSlots:     map[string]string{"commitment-test-commit-uuid-0": "vm-medium"},
+				newSlots:     map[string]string{"vm-medium": "commitment-test-commit-uuid-"},
 				remainingMB:  map[string]uint64{"hv-1/vm-medium": 0, "hv-1/vm-small": 8192},
 			},
 		},
@@ -810,7 +830,7 @@ func TestRunPhase3GlobalRemapping(t *testing.T) {
 			want: phaseWant{
 				deletedSlots:   []string{"slot-small"},
 				survivingSlots: []string{"slot-large"},
-				newSlots:       map[string]string{"commitment-test-commit-uuid-0": "vm-a"},
+				newSlots:       map[string]string{"vm-a": "commitment-test-commit-uuid-"},
 				remainingMB:    map[string]uint64{"live-host/vm-a": 0},
 			},
 		},
@@ -827,33 +847,8 @@ func TestRunPhase3GlobalRemapping(t *testing.T) {
 			},
 			want: phaseWant{
 				deletedSlots: []string{"slot-stranded"},
-				newSlots:     map[string]string{"commitment-test-commit-uuid-0": "vm-medium"},
+				newSlots:     map[string]string{"vm-medium": "commitment-test-commit-uuid-"},
 				remainingMB:  map[string]uint64{"hv-1/vm-medium": 0, "hv-1/vm-small": 8192, "hv-1/vm-large": 32768},
-			},
-		},
-		{
-			name: "existing slots have parsable indices — new slot increments correctly",
-			// allSlots (via partialSlots) includes commitment-uuid-0 and commitment-uuid-2.
-			// GetMaxSlotIndex returns 2; GetNextSlotIndex returns 3.
-			// The stranded slot triggers a delete+create; new slot name = commitment-test-commit-uuid-3.
-			partialSlots: []*v1alpha1.Reservation{
-				// These slots anchor the index sequence for GetNextSlotIndex.
-				// They are partial slots (host set), so they appear in allSlots.
-				emptyReservation("commitment-uuid-0", "host-index", 8192),
-				emptyReservation("commitment-uuid-2", "host-index", 8192),
-			},
-			emptySlots: []*v1alpha1.Reservation{
-				emptyReservation("slot-stranded", "dead-host", 32768),
-			},
-			candidates: []PAYGCandidate{
-				paygCandidate("vm-a", "live-host", "large", 32768, 0),
-			},
-			want: phaseWant{
-				deletedSlots:   []string{"slot-stranded"},
-				survivingSlots: []string{"commitment-uuid-0", "commitment-uuid-2"},
-				// GetNextSlotIndex(allSlots) = max(0,2)+1 = 3
-				newSlots:    map[string]string{"commitment-test-commit-uuid-3": "vm-a"},
-				remainingMB: map[string]uint64{"live-host/vm-a": 0},
 			},
 		},
 	}

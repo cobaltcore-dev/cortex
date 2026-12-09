@@ -373,7 +373,7 @@ func TestApplyCommitmentState(t *testing.T) {
 			validateTouched: func(t *testing.T, touched []v1alpha1.Reservation) {
 				created := 0
 				for _, r := range touched {
-					if r.Name == "commitment-abc123-2" || r.Name == "commitment-abc123-3" {
+					if r.GenerateName == "commitment-abc123-" {
 						created++
 					}
 				}
@@ -1154,7 +1154,7 @@ func TestNewReservation_SelectsAppropriateFlavor(t *testing.T) {
 			}
 
 			flavorInGroup, memoryBytes := selectFlavor(tt.deltaMemory, flavorGroup)
-			reservation, err := manager.newReservation(state, 0, flavorInGroup, memoryBytes, "syncer")
+			reservation, err := manager.newReservation(state, flavorInGroup, memoryBytes, "syncer")
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
@@ -1244,7 +1244,7 @@ func TestNewReservation_VariableRatioGroup_SelectsLargestByMemoryFewestCPU(t *te
 				FlavorGroupName: "gp-group",
 			}
 			flavorInGroup, memoryBytes := selectFlavor(deltaBytes, fg)
-			res, err := manager.newReservation(state, 0, flavorInGroup, memoryBytes, "test")
+			res, err := manager.newReservation(state, flavorInGroup, memoryBytes, "test")
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
@@ -1530,7 +1530,7 @@ func TestNewPaygReservation_CPUScaling(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			reservation, err := newPaygReservation(state, 0, tt.candidate, tt.slotMemoryMB, tt.candidate.RemainingCPUCores(), tt.flavorGroup, "test", nil, nil)
+			reservation, err := newPaygReservation(state, tt.candidate, tt.slotMemoryMB, tt.candidate.RemainingCPUCores(), tt.flavorGroup, "test", nil, nil)
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}

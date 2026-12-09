@@ -13,7 +13,6 @@ import (
 	"github.com/cobaltcore-dev/cortex/internal/scheduling/reservations"
 	hv1 "github.com/cobaltcore-dev/openstack-hypervisor-operator/api/v1"
 	"github.com/go-logr/logr"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -141,8 +140,6 @@ func (m *ReservationManager) ApplyCommitmentState(
 	}
 
 	hasChanges := deltaMemoryBytes != 0
-
-	nextSlotIndex := GetNextSlotIndex(existing)
 
 	// Phase 3 (DELETE): Delete inconsistent reservations (wrong flavor group, project, or AZ).
 	// AZ is included because the reservation is pinned to a specific host; changing AZ requires
@@ -276,19 +273,16 @@ func (m *ReservationManager) ApplyCommitmentState(
 					slotMemoryBytes = deltaMemoryBytes
 				}
 				slotMemoryMB := uint64(slotMemoryBytes) / (1024 * 1024)
-				reservation, err := newPaygReservation(desiredState, nextSlotIndex, candidate, slotMemoryMB, candidate.RemainingCPUCores(), flavorGroup, creator, m.cfg.OwnerObject, m.Scheme())
+				reservation, err := newPaygReservation(desiredState, candidate, slotMemoryMB, candidate.RemainingCPUCores(), flavorGroup, creator, m.cfg.OwnerObject, m.Scheme())
 				if err != nil {
-					return result, fmt.Errorf("failed to set owner reference on PAYG reservation slot %d: %w", nextSlotIndex, err)
+					return result, fmt.Errorf("failed to set owner reference on PAYG reservation slot: %w", err)
 				}
 				deltaMemoryBytes -= slotMemoryBytes
 				result.Created++
 				result.TouchedReservations = append(result.TouchedReservations, *reservation)
 
 				if err := m.Create(ctx, reservation); err != nil {
-					if apierrors.IsAlreadyExists(err) {
-						return result, fmt.Errorf("reservation %s already exists (collision detected): %w", reservation.Name, err)
-					}
-					return result, fmt.Errorf("failed to create PAYG reservation slot %d: %w", nextSlotIndex, err)
+					return result, fmt.Errorf("failed to create PAYG reservation slot: %w", err)
 				}
 				log.V(1).Info("created PAYG pre-allocated reservation slot",
 					"slot", reservation.Name,
@@ -297,7 +291,6 @@ func (m *ReservationManager) ApplyCommitmentState(
 					"flavorName", candidate.FlavorName,
 					"slotMemoryMB", slotMemoryMB,
 				)
-				nextSlotIndex++
 
 				if m.cfg.SlotCreationDelay > 0 && deltaMemoryBytes > 0 {
 					timer := time.NewTimer(m.cfg.SlotCreationDelay)
@@ -339,26 +332,17 @@ func (m *ReservationManager) ApplyCommitmentState(
 	for deltaMemoryBytes >= smallestMemBytes {
 		// Select the largest flavor that fits the remaining delta (flavors sorted descending by memory).
 		flavorInGroup, memoryBytes := selectFlavor(deltaMemoryBytes, flavorGroup)
-		reservation, err := m.newReservation(desiredState, nextSlotIndex, flavorInGroup, memoryBytes, creator)
+		reservation, err := m.newReservation(desiredState, flavorInGroup, memoryBytes, creator)
 		if err != nil {
-			return result, fmt.Errorf("failed to set owner reference on reservation slot %d: %w", nextSlotIndex, err)
+			return result, fmt.Errorf("failed to set owner reference on reservation slot: %w", err)
 		}
 		result.TouchedReservations = append(result.TouchedReservations, *reservation)
 		deltaMemoryBytes -= memoryBytes
 		result.Created++
 
 		if err := m.Create(ctx, reservation); err != nil {
-			if apierrors.IsAlreadyExists(err) {
-				return result, fmt.Errorf(
-					"reservation %s already exists (collision detected): %w",
-					reservation.Name, err)
-			}
-			return result, fmt.Errorf(
-				"failed to create reservation slot %d: %w",
-				nextSlotIndex, err)
+			return result, fmt.Errorf("failed to create reservation slot: %w", err)
 		}
-
-		nextSlotIndex++
 
 		// Throttle: pause between consecutive creates to spread scheduler load.
 		// Skip after the last slot (delta < smallestMemBytes) — no follow-up create to defer.
@@ -476,7 +460,6 @@ func countNewSlots(deltaMemoryBytes int64, flavorGroup compute.FlavorGroupFeatur
 
 func (m *ReservationManager) newReservation(
 	state *CommitmentState,
-	slotIndex int,
 	flavorInGroup compute.FlavorInGroup,
 	memoryBytes int64,
 	creator string,
@@ -486,7 +469,6 @@ func (m *ReservationManager) newReservation(
 	if namePrefix == "" {
 		namePrefix = fmt.Sprintf("commitment-%s-", state.CommitmentUUID)
 	}
-	name := fmt.Sprintf("%s%d", namePrefix, slotIndex)
 
 	// Scale CPU proportionally when the slot covers less than the full flavor memory.
 	// This happens when deltaMemoryBytes is smaller than the smallest available flavor.
@@ -533,9 +515,10 @@ func (m *ReservationManager) newReservation(
 
 	reservation := &v1alpha1.Reservation{
 		ObjectMeta: metav1.ObjectMeta{
-			Name: name,
+			GenerateName: namePrefix,
 			Labels: map[string]string{
 				v1alpha1.LabelReservationType: v1alpha1.ReservationTypeLabelCommittedResource,
+				v1alpha1.LabelCommitmentID:    state.CommitmentUUID,
 			},
 			Annotations: map[string]string{
 				v1alpha1.AnnotationCreatorRequestID: state.CreatorRequestID,
@@ -558,7 +541,6 @@ func (m *ReservationManager) newReservation(
 // remaining CPU cores after prior allocations).
 func newPaygReservation(
 	state *CommitmentState,
-	slotIndex int,
 	candidate PAYGCandidate,
 	slotMemoryMB uint64,
 	availableCPU int64,
@@ -572,7 +554,6 @@ func newPaygReservation(
 	if namePrefix == "" {
 		namePrefix = fmt.Sprintf("commitment-%s-", state.CommitmentUUID)
 	}
-	name := fmt.Sprintf("%s%d", namePrefix, slotIndex)
 
 	// Find the minimum VCPUs among all flavors in the group with the same memory as this candidate.
 	// Using the floor CPU count for the memory tier ensures the slot spec stays valid when a
@@ -623,9 +604,10 @@ func newPaygReservation(
 
 	reservation := &v1alpha1.Reservation{
 		ObjectMeta: metav1.ObjectMeta{
-			Name: name,
+			GenerateName: namePrefix,
 			Labels: map[string]string{
 				v1alpha1.LabelReservationType: v1alpha1.ReservationTypeLabelCommittedResource,
+				v1alpha1.LabelCommitmentID:    state.CommitmentUUID,
 			},
 			Annotations: map[string]string{
 				v1alpha1.AnnotationCreatorRequestID:    state.CreatorRequestID,
