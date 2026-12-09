@@ -12,7 +12,9 @@
   "constraints": {
     "python": "3.13"
   },
-  "dependencyDashboardOSVVulnerabilitySummary": "all",
+  "dependencyDashboard": {
+    "osvVulnerabilitySummary": "all"
+  },
   "osvVulnerabilityAlerts": true,
   "platformAutomerge": true,
   "automergeType": "pr",
