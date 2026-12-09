@@ -1,5 +1,45 @@
 # Changelog
 
+## cortex 0.9.6
+
+**Release PR:** [#1590](https://github.com/cobaltcore-dev/cortex/pull/1590)
+
+### Features
+
+- **Validate owner-refs in multicluster config** ([#1581](https://github.com/cobaltcore-dev/cortex/pull/1581))
+  The multicluster client config gains an `ownerHierarchies` block declaring cross-resource ownership contracts. On startup the client validates every entry against the resolved apiservers routing, failing loudly if a dependent and its owners would not route to the same clusters, instead of silently breaking garbage collection later.
+
+- **Ignore failover-host reservations in KVM capacity calculations** ([#1588](https://github.com/cobaltcore-dev/cortex/pull/1588))
+  Failover-host reservations are now excluded from KVM capacity calculations so they no longer distort available capacity.
+
+- **Stop capacity filter from blocking failover-host reservations** ([#1587](https://github.com/cobaltcore-dev/cortex/pull/1587))
+  The capacity filter no longer blocks placements onto failover hosts for failover-host reservations.
+
+- **Include instance UUID in trace log arguments for scheduling requests** ([#1586](https://github.com/cobaltcore-dev/cortex/pull/1586))
+  Scheduling request trace logs now carry the instance UUID, improving traceability of placement decisions.
+
+- **Resolve region and AZ on scheduling requests up front** ([#1584](https://github.com/cobaltcore-dev/cortex/pull/1584))
+  Region and AZ are now resolved on the scheduling request up front rather than inferred from the first host candidate, enabling failing placements to be surfaced on the VM CRD even when no host is available.
+
+- **Split KVM and VMware alerts into different files** ([#1582](https://github.com/cobaltcore-dev/cortex/pull/1582))
+  KVM and VMware alert rules are now maintained in separate files for clearer ownership and maintenance.
+
+### Maintenance
+
+- **Adapt to upstream VM CRD refactoring** ([#1544](https://github.com/cobaltcore-dev/cortex/pull/1544))
+- **Relocate cross-package integration tests** ([#1583](https://github.com/cobaltcore-dev/cortex/pull/1583))
+  Cross-package integration tests are separated from colocated unit tests, failoverhost coverage is restored, and dedicated test targets are added while preserving full test execution.
+
+### Helm Chart Versions
+
+| Chart | Version |
+|---|---|
+| cortex | 0.9.6 |
+| cortex-postgres | 0.6.37 |
+| cortex-shim | 0.1.44 |
+| bundles | 0.0.120 |
+| cortex-placement-shim | 0.1.44 |
+
 ## cortex 0.9.5
 
 **Release PR:** [#1579](https://github.com/cobaltcore-dev/cortex/pull/1579)
