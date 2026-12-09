@@ -91,6 +91,22 @@ func (c *Client) InitFromConf(ctx context.Context, mgr ctrl.Manager, conf Client
 	for gvkStr := range gvksByConfStr {
 		log.V(1).Info("scheme gvk registered", "gvk", gvkStr)
 	}
+	// Validate the declared owner hierarchies against the configured routing
+	// before wiring up any clusters, so a cross-cluster owner-reference conflict
+	// fails startup loudly instead of silently breaking garbage collection.
+	if err := validateOwnerHierarchies(conf, func(s string) (isList, ok bool) {
+		gvk, ok := gvksByConfStr[s]
+		if !ok {
+			return false, false
+		}
+		obj, err := c.HomeScheme.New(gvk)
+		if err != nil {
+			return false, false
+		}
+		return meta.IsListType(obj), true
+	}); err != nil {
+		return err
+	}
 	// Parse home GVKs.
 	c.homeGVKs = make(map[schema.GroupVersionKind]bool)
 	for _, gvkStr := range conf.APIServers.Home.GVKs {

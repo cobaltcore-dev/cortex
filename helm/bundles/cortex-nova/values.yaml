@@ -182,6 +182,16 @@ cortex: &cortex
           - cobaltcore.cloud/v1alpha1/VirtualMachine
           - cobaltcore.cloud/v1alpha1/VirtualMachineList
           - v1/Secret
+    # Owner-reference contracts the code relies on. The committed-resource
+    # controller creates Reservation slots owned by their CommittedResource
+    # (controllerutil.SetControllerReference), so the two must always share a
+    # cluster. The multicluster client validates this at startup: if a remote
+    # apiserver override ever routed one without the other, cortex would fail
+    # to start rather than silently break garbage collection.
+    ownerHierarchies:
+      - gvk: cortex.cloud/v1alpha1/Reservation
+        ownedBy:
+          - cortex.cloud/v1alpha1/CommittedResource
     keystoneSecretRef:
       name: cortex-nova-openstack-keystone
       namespace: default

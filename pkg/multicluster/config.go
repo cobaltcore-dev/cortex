@@ -8,6 +8,29 @@ type ClientConfig struct {
 	// Every GVK used through the multicluster client must be listed
 	// in either Home or Remotes. Unknown GVKs will cause an error.
 	APIServers APIServersConfig `json:"apiservers"`
+	// OwnerHierarchies declares the owner-reference relationships between
+	// resource kinds that the code relies on. Kubernetes garbage collection
+	// requires an owner and its dependent to reside in the same cluster, so the
+	// multicluster client validates at startup that every dependent and all of
+	// its owners route to the same home/remote apiservers. These describe the
+	// code's ownership contracts and are not tied to a specific apiserver
+	// layout: they stay the same even when remotes are added, and only exist to
+	// keep the apiservers routing honest.
+	OwnerHierarchies []OwnerHierarchy `json:"ownerHierarchies,omitempty"`
+}
+
+// OwnerHierarchy declares that a dependent resource kind (GVK) is owned, via
+// Kubernetes owner references, by one or more owner kinds (OwnedBy). Because
+// cross-cluster owner references are not honoured by garbage collection, the
+// dependent and every owner must route to exactly the same cluster(s). The
+// multicluster client enforces this during InitFromConf.
+type OwnerHierarchy struct {
+	// GVK is the dependent resource kind, formatted as "<group>/<version>/<Kind>".
+	GVK string `json:"gvk"`
+	// OwnedBy lists the possible owner resource kinds, each formatted as
+	// "<group>/<version>/<Kind>". The list enumerates owner kinds a dependent
+	// may carry, not owners that must all be present simultaneously.
+	OwnedBy []string `json:"ownedBy"`
 }
 
 // APIServersConfig separates resources into home and remote clusters.
