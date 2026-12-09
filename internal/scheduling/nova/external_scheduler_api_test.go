@@ -979,7 +979,7 @@ func TestNovaExternalScheduler_ResolvesAZForInitialPlacement(t *testing.T) {
 		targetHost := "compute-x"
 		result := compute.PlacementResult{TargetHost: &targetHost, OrderedHosts: []string{targetHost}}
 		if post != nil {
-			if err := post(ctx, req, result); err != nil {
+			if err := post(ctx, req, result, nil); err != nil {
 				return compute.PlacementResult{}, err
 			}
 		}
