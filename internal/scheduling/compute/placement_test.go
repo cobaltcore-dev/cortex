@@ -80,7 +80,7 @@ func TestRunPreThenPost(t *testing.T) {
 		order = append(order, "pre")
 		return nil
 	}
-	post := func(_ context.Context, _ PlacementRequest, _ PlacementResult) error {
+	post := func(_ context.Context, _ PlacementRequest, _ PlacementResult, _ error) error {
 		order = append(order, "post")
 		return nil
 	}
@@ -102,24 +102,35 @@ func TestRunNilHooks(t *testing.T) {
 func TestRunPostHookErrorAborts(t *testing.T) {
 	s := newTestPlacement(&fakePipeline{}, &fakeGatherer{})
 	boom := errors.New("boom")
-	post := func(_ context.Context, _ PlacementRequest, _ PlacementResult) error { return boom }
+	post := func(_ context.Context, _ PlacementRequest, _ PlacementResult, _ error) error { return boom }
 	_, err := s.Run(context.Background(), PlacementRequest{Pipeline: "p"}, nil, post)
 	if !errors.Is(err, boom) {
 		t.Fatalf("expected boom error, got %v", err)
 	}
 }
 
-func TestRunPipelineErrorSkipsPostHook(t *testing.T) {
+func TestRunPipelineErrorPassedToPostHook(t *testing.T) {
 	boom := errors.New("pipeline failed")
 	s := newTestPlacement(&fakePipeline{err: boom}, &fakeGatherer{})
-	var ran bool
-	post := func(_ context.Context, _ PlacementRequest, _ PlacementResult) error { ran = true; return nil }
+	var got error
+	post := func(_ context.Context, _ PlacementRequest, _ PlacementResult, runErr error) error {
+		got = runErr
+		return runErr
+	}
 	_, err := s.Run(context.Background(), PlacementRequest{Pipeline: "p"}, nil, post)
+	if !errors.Is(got, boom) {
+		t.Fatalf("expected post-hook to receive pipeline error, got %v", got)
+	}
 	if !errors.Is(err, boom) {
 		t.Fatalf("expected pipeline error, got %v", err)
 	}
-	if ran {
-		t.Fatal("post-hook must not run when the pipeline errors")
+}
+
+func TestRunPipelineErrorWithoutPostHook(t *testing.T) {
+	boom := errors.New("pipeline failed")
+	s := newTestPlacement(&fakePipeline{err: boom}, &fakeGatherer{})
+	if _, err := s.Run(context.Background(), PlacementRequest{Pipeline: "p"}, nil, nil); !errors.Is(err, boom) {
+		t.Fatalf("expected pipeline error, got %v", err)
 	}
 }
 
@@ -195,7 +206,7 @@ func TestRunHoldsLockAcrossPostHook(t *testing.T) {
 	releaseFirst := make(chan struct{})
 	secondDone := make(chan struct{})
 
-	var slowPost PostHook = func(_ context.Context, _ PlacementRequest, _ PlacementResult) error {
+	var slowPost PostHook = func(_ context.Context, _ PlacementRequest, _ PlacementResult, _ error) error {
 		close(firstInPost)
 		<-releaseFirst
 		return nil
@@ -238,7 +249,7 @@ func TestRunWithoutLockDoesNotBlock(t *testing.T) {
 
 	firstInPost := make(chan struct{})
 	releaseFirst := make(chan struct{})
-	var slowPost PostHook = func(_ context.Context, _ PlacementRequest, _ PlacementResult) error {
+	var slowPost PostHook = func(_ context.Context, _ PlacementRequest, _ PlacementResult, _ error) error {
 		close(firstInPost)
 		<-releaseFirst
 		return nil

@@ -288,7 +288,10 @@ func (httpAPI *httpAPI) NovaExternalScheduler(w http.ResponseWriter, r *http.Req
 	// Side effects run as a single post-hook after the pipeline, under the
 	// scheduler lock. It operates on the Nova wire request (which carries the
 	// fields the VM resource and CR tracking need) plus the typed result.
-	postHook := func(ctx context.Context, schedReq compute.PlacementRequest, result compute.PlacementResult) error {
+	postHook := func(ctx context.Context, schedReq compute.PlacementRequest, result compute.PlacementResult, runErr error) error {
+		if runErr != nil {
+			return runErr
+		}
 		// VM-resource creation.
 		switch {
 		case requestData.Options.ReadOnly:

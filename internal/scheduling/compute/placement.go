@@ -36,10 +36,13 @@ type PreHook func(ctx context.Context, req *PlacementRequest) error
 
 // PostHook is a caller-provided side effect executed after the pipeline run,
 // under the scheduling lock (e.g. upserting the VM resource, recording the
-// decision). It receives the typed pipeline result. Returning an error aborts
-// the run; non-fatal side effects should log and return nil so the placement
-// decision still stands. A nil PostHook is a no-op.
-type PostHook func(ctx context.Context, req PlacementRequest, result PlacementResult) error
+// decision). It receives the typed pipeline result and the pipeline run error,
+// so it can also react to failed runs while still holding the lock. The
+// returned error becomes the error of the run; to propagate a pipeline failure
+// the hook must return runErr. Non-fatal side effects should log and return nil
+// so the placement decision still stands. A nil PostHook is a no-op and the
+// pipeline run error is returned as-is.
+type PostHook func(ctx context.Context, req PlacementRequest, result PlacementResult, runErr error) error
 
 // Placement is the single in-process owner of Nova placement decisions. It holds
 // the one shared scheduling lock and runs the pipeline plus a caller-provided
@@ -126,15 +129,10 @@ func (s *Placement) run(
 	}
 
 	result, runErr := pipeline.Run(req)
-	if runErr != nil {
-		return PlacementResult{}, runErr
-	}
-
-	// The post-hook runs after a successful pipeline run, under the lock.
+	// The post-hook runs after the pipeline run, under the lock, and decides
+	// how to handle a pipeline error.
 	if post != nil {
-		if err := post(ctx, req, result); err != nil {
-			return result, err
-		}
+		return result, post(ctx, req, result, runErr)
 	}
-	return result, nil
+	return result, runErr
 }
