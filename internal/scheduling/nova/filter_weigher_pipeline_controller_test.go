@@ -4,37 +4,13 @@
 package nova
 
 import (
-	"context"
 	"testing"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/cobaltcore-dev/cortex/api/v1alpha1"
-	"github.com/cobaltcore-dev/cortex/internal/scheduling/compute"
 	"github.com/cobaltcore-dev/cortex/internal/scheduling/lib"
 )
-
-// mockCandidateGatherer implements CandidateGatherer for testing
-type mockCandidateGatherer struct {
-	called        bool
-	err           error
-	gatheredHosts []compute.Host
-}
-
-func (m *mockCandidateGatherer) MutateWithAllCandidates(ctx context.Context, request *compute.PlacementRequest) error {
-	m.called = true
-	if m.err != nil {
-		return m.err
-	}
-	if m.gatheredHosts != nil {
-		request.Hosts = m.gatheredHosts
-		request.Weights = make(map[string]float64)
-		for _, host := range m.gatheredHosts {
-			request.Weights[host.ComputeHost] = 0.0
-		}
-	}
-	return nil
-}
 
 func TestFilterWeigherPipelineController_InitPipeline(t *testing.T) {
 	controller := &FilterWeigherPipelineController{

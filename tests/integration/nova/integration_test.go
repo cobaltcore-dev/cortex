@@ -1,7 +1,7 @@
 // Copyright SAP SE
 // SPDX-License-Identifier: Apache-2.0
 
-package nova
+package nova_test
 
 import (
 	"bytes"
@@ -10,13 +10,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
-	"sync"
 	"testing"
 
 	novaapi "github.com/cobaltcore-dev/cortex/api/external/nova"
 	"github.com/cobaltcore-dev/cortex/api/v1alpha1"
 	"github.com/cobaltcore-dev/cortex/internal/scheduling/compute"
 	"github.com/cobaltcore-dev/cortex/internal/scheduling/lib"
+	"github.com/cobaltcore-dev/cortex/internal/scheduling/nova"
 	"github.com/cobaltcore-dev/cortex/internal/scheduling/nova/crs"
 	"github.com/cobaltcore-dev/cortex/internal/scheduling/nova/plugins/filters"
 	"github.com/cobaltcore-dev/cortex/internal/scheduling/nova/plugins/weighers"
@@ -244,25 +244,26 @@ func newDomainNovaRequest(instanceUUID, domainName, checkType string, hosts []st
 // Integration Test Infrastructure
 // ============================================================================
 
-// metricsRegistered ensures we only register metrics once per test run
-var metricsRegistered sync.Once
-var sharedMonitor lib.FilterWeigherPipelineMonitor
-
-func getSharedMonitor() lib.FilterWeigherPipelineMonitor {
-	metricsRegistered.Do(func() {
-		sharedMonitor = lib.NewPipelineMonitor()
-	})
-	return sharedMonitor
-}
-
 // IntegrationTestServer wraps the HTTP API with a real scheduling pipeline
 // backed by a fake k8s client. This allows sending real HTTP requests
 // to test the full scheduling flow.
 type IntegrationTestServer struct {
 	Server     *httptest.Server
 	K8sClient  client.Client
-	Controller *FilterWeigherPipelineController
+	Controller *nova.FilterWeigherPipelineController
 }
+
+type passthroughGatherer struct{}
+
+func (passthroughGatherer) MutateWithAllCandidates(context.Context, *compute.PlacementRequest) error {
+	return nil
+}
+
+// noopAZResolver leaves the request's region/AZ untouched (these tests seed
+// their own locations and don't exercise resolution).
+type noopAZResolver struct{}
+
+func (noopAZResolver) Resolve(context.Context, *compute.PlacementRequest) error { return nil }
 
 // PipelineConfig defines the filters and weighers for a test pipeline
 type PipelineConfig struct {
@@ -299,14 +300,13 @@ func NewIntegrationTestServer(t *testing.T, pipelineConfig PipelineConfig, objec
 		WithObjects(objects...).
 		Build()
 
-	// Create the pipeline controller with shared monitor to avoid duplicate registration
-	controller := &FilterWeigherPipelineController{
+	controller := &nova.FilterWeigherPipelineController{
 		BasePipelineController: lib.BasePipelineController[lib.FilterWeigherPipeline[compute.PlacementRequest]]{
 			Client:          k8sClient,
 			Pipelines:       make(map[string]lib.FilterWeigherPipeline[compute.PlacementRequest]),
 			PipelineConfigs: make(map[string]v1alpha1.Pipeline),
 		},
-		Monitor: getSharedMonitor(),
+		Monitor: lib.NewPipelineMonitor(),
 	}
 
 	// Create and register the test pipeline
@@ -338,14 +338,9 @@ func NewIntegrationTestServer(t *testing.T, pipelineConfig PipelineConfig, objec
 	// Create the HTTP API backed by a real compute.Placement over the controller.
 	// KVM requests trigger candidate gathering; use a passthrough gatherer
 	// (nil gatheredHosts) so the test's preselected hosts are preserved.
-	scheduler := compute.NewPlacement(controller, &mockCandidateGatherer{})
-	api := &httpAPI{
-		config:     HTTPAPIConfig{},
-		monitor:    lib.NewSchedulerMonitor(), // Create new monitor but don't register
-		scheduler:  scheduler,
-		vmHandler:  &VirtualMachineHandler{Client: k8sClient},
-		crRecorder: crs.Recorder{Client: k8sClient},
-	}
+	scheduler := compute.NewPlacement(controller, passthroughGatherer{})
+	api := nova.NewAPI(nova.HTTPAPIConfig{}, scheduler,
+		&nova.VirtualMachineHandler{Client: k8sClient}, noopAZResolver{}, crs.Recorder{Client: k8sClient}, nova.FeatureGates{}, nil)
 
 	// Create test server
 	mux := http.NewServeMux()

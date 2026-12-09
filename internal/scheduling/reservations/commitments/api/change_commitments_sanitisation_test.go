@@ -5,7 +5,9 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -17,6 +19,7 @@ import (
 	"github.com/cobaltcore-dev/cortex/pkg/multicluster"
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
+	"github.com/sapcc/go-api-declarations/liquid"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -78,10 +81,9 @@ func (c *rejectAllCRClient) Create(ctx context.Context, obj client.Object, opts 
 // Sanitisation test environment
 // ============================================================================
 
-// sanitisationEnv bundles a CRTestEnv (for HTTP calls and k8s assertions) with a Prometheus
-// registry so metric values can be inspected after each request.
+// sanitisationEnv keeps the HTTP server and its metrics registry together.
 type sanitisationEnv struct {
-	te       *CRTestEnv
+	server   *httptest.Server
 	registry *prometheus.Registry
 }
 
@@ -109,9 +111,34 @@ func newSanitisationEnv(t *testing.T, k8sClient client.Client, cfg *commitments.
 	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
 	return &sanitisationEnv{
-		te:       &CRTestEnv{T: t, K8sClient: k8sClient, HTTPServer: server},
+		server:   server,
 		registry: registry,
 	}
+}
+
+func (env *sanitisationEnv) call(t *testing.T, body string) (result liquid.CommitmentChangeResponse, rawBody string, statusCode int) {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost,
+		env.server.URL+"/commitments/v1/change-commitments", strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("create request: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := env.server.Client().Do(req)
+	if err != nil {
+		t.Fatalf("send request: %v", err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read response: %v", err)
+	}
+	if resp.StatusCode == http.StatusOK {
+		if err := json.Unmarshal(raw, &result); err != nil {
+			t.Fatalf("decode response: %v", err)
+		}
+	}
+	return result, string(raw), resp.StatusCode
 }
 
 // buildFakeK8sClientForSanitisation creates a fake k8s client pre-populated with the knowledge CRD.
@@ -266,7 +293,7 @@ func TestSanitisedRejectionReasons(t *testing.T) {
 
 			reqJSON := buildRequestJSON(newCommitmentRequest(tc.az, tc.dryRun, infoVersion,
 				createCommitment("hw_version_hana_1_ram", "project-A", "uuid-san", "confirmed", 2)))
-			resp, body, statusCode := env.te.CallChangeCommitmentsAPI(reqJSON)
+			resp, body, statusCode := env.call(t, reqJSON)
 
 			if statusCode != tc.wantStatusCode {
 				t.Fatalf("HTTP status = %d, want %d", statusCode, tc.wantStatusCode)
@@ -304,7 +331,7 @@ func TestMetricUnknownAZ(t *testing.T) {
 
 	reqJSON := buildRequestJSON(newCommitmentRequest("az-bad-metric", false, infoVersion,
 		createCommitment("hw_version_hana_1_ram", "project-A", "uuid-metric-bad-req", "confirmed", 2)))
-	_, _, statusCode := env.te.CallChangeCommitmentsAPI(reqJSON)
+	_, _, statusCode := env.call(t, reqJSON)
 
 	if statusCode != http.StatusOK {
 		t.Fatalf("expected HTTP 200, got %d", statusCode)

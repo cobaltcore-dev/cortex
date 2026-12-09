@@ -43,6 +43,8 @@ func (c HTTPAPIConfig) forcedDestinationEnabled() bool {
 type HTTPAPI interface {
 	// Bind the server handlers.
 	Init(*http.ServeMux)
+	// Handle a Nova external-scheduler request.
+	NovaExternalScheduler(http.ResponseWriter, *http.Request)
 }
 
 // runner is the subset of compute.Placement the HTTP API depends on. It is an
@@ -69,6 +71,7 @@ type httpAPI struct {
 	monitor         scheduling.APIMonitor
 	scheduler       runner
 	vmHandler       *VirtualMachineHandler
+	azResolver      AZResolver
 	crRecorder      crs.Recorder
 	featureGates    FeatureGates
 	config          HTTPAPIConfig
@@ -84,6 +87,7 @@ func NewAPI(
 	config HTTPAPIConfig,
 	scheduler *compute.Placement,
 	vmHandler *VirtualMachineHandler,
+	azResolver AZResolver,
 	crRecorder crs.Recorder,
 	featureGates FeatureGates,
 	failoverMatcher FailoverHostMatcher,
@@ -93,6 +97,7 @@ func NewAPI(
 		monitor:         scheduling.NewSchedulerMonitor(),
 		scheduler:       scheduler,
 		vmHandler:       vmHandler,
+		azResolver:      azResolver,
 		crRecorder:      crRecorder,
 		featureGates:    featureGates,
 		config:          config,
@@ -271,10 +276,19 @@ func (httpAPI *httpAPI) NovaExternalScheduler(w http.ResponseWriter, r *http.Req
 	// Translate the Nova wire request into the typed pipeline request.
 	schedReq := ToSchedulerRequest(requestData, intent, requestData.Pipeline)
 
+	// Settle the VM's region/AZ up front and write them onto the request, so the
+	// AZ filter and VM creation share one decided location instead of inferring
+	// it from the winning host. Non-fatal: on failure we proceed with the
+	// request's original location (mandatory VM creation still fails later if it
+	// needs one).
+	if err := httpAPI.azResolver.Resolve(ctx, &schedReq); err != nil {
+		logger.Error(err, "failed to resolve region/availability zone, continuing with request as-is")
+	}
+
 	// Side effects run as a single post-hook after the pipeline, under the
 	// scheduler lock. It operates on the Nova wire request (which carries the
 	// fields the VM resource and CR tracking need) plus the typed result.
-	postHook := func(ctx context.Context, _ compute.PlacementRequest, result compute.PlacementResult) error {
+	postHook := func(ctx context.Context, schedReq compute.PlacementRequest, result compute.PlacementResult) error {
 		// VM-resource creation.
 		switch {
 		case requestData.Options.ReadOnly:
@@ -286,7 +300,7 @@ func (httpAPI *httpAPI) NovaExternalScheduler(w http.ResponseWriter, r *http.Req
 		case schedReq.HypervisorFamily != api.HypervisorFamilyKVM:
 			logger.V(1).Info("skipping virtual machine creation, unsupported hypervisor type", "instanceUUID", requestData.Spec.Data.InstanceUUID)
 		default:
-			if upsertErr := httpAPI.vmHandler.Upsert(ctx, result, requestData, intent); upsertErr != nil {
+			if upsertErr := httpAPI.vmHandler.Upsert(ctx, result, requestData, schedReq, intent); upsertErr != nil {
 				if httpAPI.featureGates.VirtualMachineCreationMandatory {
 					return fmt.Errorf("failed to upsert virtual machine resource: %w", upsertErr)
 				}

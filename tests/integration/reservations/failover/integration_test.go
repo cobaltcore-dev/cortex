@@ -1,7 +1,7 @@
 // Copyright SAP SE
 // SPDX-License-Identifier: Apache-2.0
 
-package failover
+package failover_test
 
 import (
 	"bytes"
@@ -13,7 +13,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -22,9 +21,11 @@ import (
 	"github.com/cobaltcore-dev/cortex/internal/scheduling/compute"
 	"github.com/cobaltcore-dev/cortex/internal/scheduling/lib"
 	"github.com/cobaltcore-dev/cortex/internal/scheduling/nova"
+	"github.com/cobaltcore-dev/cortex/internal/scheduling/nova/crs"
 	"github.com/cobaltcore-dev/cortex/internal/scheduling/nova/plugins/filters"
 	"github.com/cobaltcore-dev/cortex/internal/scheduling/nova/plugins/weighers"
 	"github.com/cobaltcore-dev/cortex/internal/scheduling/reservations"
+	"github.com/cobaltcore-dev/cortex/internal/scheduling/reservations/failover"
 	hv1 "github.com/cobaltcore-dev/openstack-hypervisor-operator/api/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -46,6 +47,12 @@ type passthroughGatherer struct{}
 func (passthroughGatherer) MutateWithAllCandidates(context.Context, *compute.PlacementRequest) error {
 	return nil
 }
+
+// noopAZResolver leaves the request's region/AZ untouched (these tests don't
+// exercise region/AZ resolution).
+type noopAZResolver struct{}
+
+func (noopAZResolver) Resolve(context.Context, *compute.PlacementRequest) error { return nil }
 
 // ============================================================================
 // Integration Tests
@@ -964,18 +971,18 @@ func (env *IntegrationTestEnv) LogStateSummary() {
 func (env *IntegrationTestEnv) TriggerFailoverReconcile(flavorRequirements map[string]int) error {
 	env.T.Helper()
 
-	// Drive the same in-process pipeline the testHTTPAPI uses, so the failover
+	// Drive the same in-process pipeline the HTTP API uses, so the failover
 	// reservation flow exercises the real scheduler over the env's nova controller.
 	scheduler := compute.NewPlacement(env.NovaController, passthroughGatherer{})
 
-	config := FailoverConfig{
+	config := failover.FailoverConfig{
 		ReconcileInterval:          metav1.Duration{Duration: time.Minute},
 		Creator:                    "test-failover-controller",
 		FlavorFailoverRequirements: flavorRequirements,
 	}
 	config.ApplyDefaults()
 
-	controller := NewFailoverReservationController(
+	controller := failover.NewFailoverReservationController(
 		env.K8sClient,
 		env.VMSource,
 		config,
@@ -996,13 +1003,13 @@ func (env *IntegrationTestEnv) TriggerReservationValidation(flavorRequirements m
 	env.T.Helper()
 
 	scheduler := compute.NewPlacement(env.NovaController, passthroughGatherer{})
-	config := FailoverConfig{
+	config := failover.FailoverConfig{
 		ReconcileInterval:          metav1.Duration{Duration: time.Minute},
 		Creator:                    "test-failover-controller",
 		FlavorFailoverRequirements: flavorRequirements,
 	}
 	config.ApplyDefaults()
-	controller := NewFailoverReservationController(env.K8sClient, env.VMSource, config, scheduler, nil)
+	controller := failover.NewFailoverReservationController(env.K8sClient, env.VMSource, config, scheduler, nil)
 
 	for _, res := range env.ListReservations() {
 		if res.Spec.Type != v1alpha1.ReservationTypeFailover {
@@ -1349,16 +1356,6 @@ func (env *IntegrationTestEnv) simulateHostFailure(failedHosts, allHosts []strin
 // Helper Functions
 // ============================================================================
 
-var metricsRegistered sync.Once
-var sharedMonitor lib.FilterWeigherPipelineMonitor
-
-func getSharedMonitor() lib.FilterWeigherPipelineMonitor {
-	metricsRegistered.Do(func() {
-		sharedMonitor = lib.NewPipelineMonitor()
-	})
-	return sharedMonitor
-}
-
 // MockVMSource implements VMSource for testing without requiring a database.
 type MockVMSource struct {
 	VMs []reservations.VM
@@ -1483,7 +1480,7 @@ func newIntegrationTestEnvWithOptions(t *testing.T, vms []reservations.VM, hyper
 			Pipelines:       make(map[string]lib.FilterWeigherPipeline[compute.PlacementRequest]),
 			PipelineConfigs: make(map[string]v1alpha1.Pipeline),
 		},
-		Monitor: getSharedMonitor(),
+		Monitor: lib.NewPipelineMonitor(),
 	}
 
 	// filters assembles a pipeline's filter list: optional domain filters first,
@@ -1522,7 +1519,7 @@ func newIntegrationTestEnvWithOptions(t *testing.T, vms []reservations.VM, hyper
 			},
 		},
 		{
-			ObjectMeta: metav1.ObjectMeta{Name: PipelineNewFailoverReservation},
+			ObjectMeta: metav1.ObjectMeta{Name: failover.PipelineNewFailoverReservation},
 			Spec: v1alpha1.PipelineSpec{
 				Type:     v1alpha1.PipelineTypeFilterWeigher,
 				Filters:  buildFilters(true),
@@ -1554,7 +1551,8 @@ func newIntegrationTestEnvWithOptions(t *testing.T, vms []reservations.VM, hyper
 		novaController.PipelineConfigs[pipeline.Name] = pipeline
 	}
 
-	api := &testHTTPAPI{scheduler: compute.NewPlacement(novaController, passthroughGatherer{})}
+	api := nova.NewAPI(nova.HTTPAPIConfig{}, compute.NewPlacement(novaController, passthroughGatherer{}),
+		nil, noopAZResolver{}, crs.Recorder{}, nova.FeatureGates{}, nil)
 	mux := http.NewServeMux()
 	mux.HandleFunc("/scheduler/nova/external", api.NovaExternalScheduler)
 	server := httptest.NewServer(mux)
@@ -1567,54 +1565,6 @@ func newIntegrationTestEnvWithOptions(t *testing.T, vms []reservations.VM, hyper
 		NovaController:   novaController,
 		VMSource:         NewMockVMSource(vms),
 		SchedulerBaseURL: server.URL,
-	}
-}
-
-// testHTTPAPI is a simplified HTTP API for testing that delegates to the controller.
-// It does NOT shuffle evacuation hosts, ensuring deterministic test results.
-type testHTTPAPI struct {
-	scheduler *compute.Placement
-}
-
-// NovaExternalScheduler handles the POST request from the Nova scheduler.
-func (api *testHTTPAPI) NovaExternalScheduler(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "invalid request method", http.StatusMethodNotAllowed)
-		return
-	}
-
-	defer r.Body.Close()
-
-	var requestData novaapi.ExternalSchedulerRequest
-	if err := json.NewDecoder(r.Body).Decode(&requestData); err != nil {
-		http.Error(w, "failed to decode request body", http.StatusBadRequest)
-		return
-	}
-
-	pipelineName := requestData.Pipeline
-	if pipelineName == "" {
-		pipelineName = "test-filter-pipeline"
-	}
-
-	// Resolve the scheduling intent from the request hints, mirroring the
-	// production handler (external_scheduler_api.go).
-	intent, err := requestData.GetIntent()
-	if err != nil {
-		intent = novaapi.CreateIntent
-	}
-
-	req := nova.ToSchedulerRequest(requestData, intent, pipelineName)
-	out, err := api.scheduler.Run(r.Context(), req, nil, nil)
-	if err != nil {
-		http.Error(w, "failed to process scheduling decision", http.StatusInternalServerError)
-		return
-	}
-
-	response := novaapi.ExternalSchedulerResponse{Hosts: out.OrderedHosts}
-	w.Header().Set("Content-Type", "application/json")
-	if err := json.NewEncoder(w).Encode(response); err != nil {
-		http.Error(w, "failed to encode response", http.StatusInternalServerError)
-		return
 	}
 }
 

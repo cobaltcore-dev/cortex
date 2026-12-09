@@ -8,6 +8,8 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"sort"
+	"strconv"
 	"testing"
 	"time"
 
@@ -551,4 +553,131 @@ func makeUsageTestReservationWithTimes(commitmentUUID, projectID, flavorGroup, a
 	}
 
 	return res
+}
+
+type TestFlavor struct {
+	Name        string
+	Group       string
+	MemoryMB    int64
+	VCPUs       int64
+	DiskGB      uint64
+	VideoRAMMiB *uint64
+}
+
+func (f *TestFlavor) ToFlavorInGroup() compute.FlavorInGroup {
+	disk := f.DiskGB
+	if disk == 0 {
+		disk = 40
+	}
+	extra := map[string]string{"quota:hw_version": f.Group}
+	if f.VideoRAMMiB != nil {
+		extra["hw_video:ram_max_mb"] = strconv.FormatUint(*f.VideoRAMMiB, 10)
+	}
+	return compute.FlavorInGroup{
+		Name: f.Name, MemoryMB: uint64(f.MemoryMB), VCPUs: uint64(f.VCPUs), //nolint:gosec // test flavors have positive capacities
+		DiskGB: disk, ExtraSpecs: extra,
+	}
+}
+
+type FlavorGroupsKnowledge struct {
+	InfoVersion int64
+	Groups      []compute.FlavorGroupFeature
+}
+
+type TestFlavorGroup struct {
+	infoVersion int64
+	flavors     []compute.FlavorInGroup
+}
+
+func (tg TestFlavorGroup) ToFlavorGroupsKnowledge() FlavorGroupsKnowledge {
+	byGroup := make(map[string][]compute.FlavorInGroup)
+	for _, f := range tg.flavors {
+		name := f.ExtraSpecs["quota:hw_version"]
+		byGroup[name] = append(byGroup[name], f)
+	}
+	names := make([]string, 0, len(byGroup))
+	for name := range byGroup {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	groups := make([]compute.FlavorGroupFeature, 0, len(names))
+	for _, name := range names {
+		flavors := byGroup[name]
+		sort.Slice(flavors, func(i, j int) bool { return flavors[i].MemoryMB > flavors[j].MemoryMB })
+		var minRatio, maxRatio uint64 = ^uint64(0), 0
+		for _, f := range flavors {
+			if f.VCPUs == 0 {
+				continue
+			}
+			ratio := f.MemoryMB / f.VCPUs
+			minRatio = min(minRatio, ratio)
+			maxRatio = max(maxRatio, ratio)
+		}
+		group := compute.FlavorGroupFeature{
+			Name: name, Flavors: flavors,
+			SmallestFlavor: flavors[len(flavors)-1], LargestFlavor: flavors[0],
+		}
+		if minRatio == maxRatio && maxRatio != 0 {
+			group.RamCoreRatio = &minRatio
+		} else if maxRatio != 0 {
+			group.RamCoreRatioMin, group.RamCoreRatioMax = &minRatio, &maxRatio
+		}
+		groups = append(groups, group)
+	}
+	return FlavorGroupsKnowledge{InfoVersion: tg.infoVersion, Groups: groups}
+}
+
+func buildFlavorGroupsKnowledge(flavors []*TestFlavor, infoVersion int64) FlavorGroupsKnowledge {
+	converted := make([]compute.FlavorInGroup, 0, len(flavors))
+	for _, f := range flavors {
+		converted = append(converted, f.ToFlavorInGroup())
+	}
+	return (TestFlavorGroup{infoVersion: infoVersion, flavors: converted}).ToFlavorGroupsKnowledge()
+}
+
+func createKnowledgeCRD(groups FlavorGroupsKnowledge) *v1alpha1.Knowledge {
+	raw, err := v1alpha1.BoxFeatureList(groups.Groups)
+	if err != nil {
+		panic(err)
+	}
+	return &v1alpha1.Knowledge{
+		ObjectMeta: metav1.ObjectMeta{Name: "flavor-groups"},
+		Spec:       v1alpha1.KnowledgeSpec{SchedulingDomain: v1alpha1.SchedulingDomainNova},
+		Status: v1alpha1.KnowledgeStatus{
+			Conditions: []metav1.Condition{{Type: v1alpha1.KnowledgeConditionReady, Status: metav1.ConditionTrue, Reason: "Extracted"}},
+			Raw:        raw, LastContentChange: metav1.NewTime(time.Unix(groups.InfoVersion, 0)),
+		},
+	}
+}
+
+type mockVMSource struct {
+	vms map[string][]reservations.VM
+	err error
+}
+
+func (m *mockVMSource) ListVMsByProject(_ context.Context, projectID string) ([]reservations.VM, error) {
+	if m.err != nil {
+		return nil, m.err
+	}
+	return m.vms[projectID], nil
+}
+
+func (m *mockVMSource) ListVMs(context.Context) ([]reservations.VM, error) {
+	return nil, nil
+}
+
+func (m *mockVMSource) ListVMsOnHypervisors(context.Context, *hv1.HypervisorList, bool) ([]reservations.VM, error) {
+	return nil, nil
+}
+
+func (m *mockVMSource) GetVM(context.Context, string) (*reservations.VM, error) {
+	return nil, nil
+}
+
+func (m *mockVMSource) IsServerActive(context.Context, string) (bool, error) {
+	return false, nil
+}
+
+func (m *mockVMSource) GetDeletedVMInfo(context.Context, string) (*reservations.DeletedVMInfo, error) {
+	return nil, nil
 }

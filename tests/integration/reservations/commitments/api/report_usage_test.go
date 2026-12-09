@@ -1,7 +1,7 @@
 // Copyright SAP SE
 // SPDX-License-Identifier: Apache-2.0
 
-package api
+package api_test
 
 import (
 	"bytes"
@@ -20,6 +20,7 @@ import (
 	"github.com/cobaltcore-dev/cortex/internal/knowledge/extractor/plugins/compute"
 	"github.com/cobaltcore-dev/cortex/internal/scheduling/reservations"
 	commitments "github.com/cobaltcore-dev/cortex/internal/scheduling/reservations/commitments"
+	commitmentsapi "github.com/cobaltcore-dev/cortex/internal/scheduling/reservations/commitments/api"
 	hv1 "github.com/cobaltcore-dev/openstack-hypervisor-operator/api/v1"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/sapcc/go-api-declarations/liquid"
@@ -644,7 +645,7 @@ type UsageTestEnv struct {
 	DBClient     *mockVMSource
 	FlavorGroups FlavorGroupsKnowledge
 	HTTPServer   *httptest.Server
-	API          *HTTPAPI
+	API          *commitmentsapi.HTTPAPI
 }
 
 func newUsageTestEnv(
@@ -765,7 +766,7 @@ func newUsageTestEnv(
 	if config != nil && config.FlavorGroupResourceConfig != nil {
 		apiConfig.FlavorGroupResourceConfig = config.FlavorGroupResourceConfig
 	}
-	api := NewAPIWithConfig(k8sClient, apiConfig, dbClient)
+	api := commitmentsapi.NewAPIWithConfig(k8sClient, apiConfig, dbClient)
 	mux := http.NewServeMux()
 	registry := prometheus.NewRegistry()
 	api.Init(mux, registry, log.Log)
