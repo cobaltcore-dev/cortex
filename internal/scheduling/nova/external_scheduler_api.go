@@ -14,6 +14,7 @@ import (
 	"slices"
 
 	api "github.com/cobaltcore-dev/cortex/api/external/nova"
+	"github.com/cobaltcore-dev/cortex/api/v1alpha1"
 
 	"github.com/cobaltcore-dev/cortex/internal/scheduling/compute"
 	scheduling "github.com/cobaltcore-dev/cortex/internal/scheduling/lib"
@@ -193,6 +194,25 @@ func limitHostsToRequest(request api.ExternalSchedulerRequest, hosts []string) [
 	return limited
 }
 
+// shouldUpsertVM reports whether the scheduling outcome of the request should be
+// recorded on a VirtualMachine resource.
+func (httpAPI *httpAPI) shouldUpsertVM(logger logr.Logger, requestData api.ExternalSchedulerRequest, schedReq compute.PlacementRequest, intent v1alpha1.SchedulingIntent) bool {
+	instanceUUID := requestData.Spec.Data.InstanceUUID
+	switch {
+	case requestData.Options.ReadOnly:
+		logger.V(1).Info("skipping virtual machine creation, request is read-only", "instanceUUID", instanceUUID)
+	case !httpAPI.featureGates.VirtualMachineCreation:
+		logger.V(1).Info("skipping virtual machine creation, feature gate disabled", "instanceUUID", instanceUUID)
+	case !slices.Contains(api.NovaIntents, intent):
+		logger.V(1).Info("skipping virtual machine creation, intent not triggered by Nova", "instanceUUID", instanceUUID, "intent", intent)
+	case schedReq.HypervisorFamily != api.HypervisorFamilyKVM:
+		logger.V(1).Info("skipping virtual machine creation, unsupported hypervisor type", "instanceUUID", instanceUUID)
+	default:
+		return true
+	}
+	return false
+}
+
 // Handle the POST request from the Nova scheduler.
 // The request contains a spec of the vm to be scheduled, a list of hosts,
 // and a map of weights that were calculated by the Nova weigher pipeline.
@@ -289,27 +309,22 @@ func (httpAPI *httpAPI) NovaExternalScheduler(w http.ResponseWriter, r *http.Req
 	// scheduler lock. It operates on the Nova wire request (which carries the
 	// fields the VM resource and CR tracking need) plus the typed result.
 	postHook := func(ctx context.Context, schedReq compute.PlacementRequest, result compute.PlacementResult, runErr error) error {
-		if runErr != nil {
-			return runErr
-		}
-		// VM-resource creation.
-		switch {
-		case requestData.Options.ReadOnly:
-			logger.V(1).Info("skipping virtual machine creation, request is read-only", "instanceUUID", requestData.Spec.Data.InstanceUUID)
-		case !httpAPI.featureGates.VirtualMachineCreation:
-			logger.V(1).Info("skipping virtual machine creation, feature gate disabled", "instanceUUID", requestData.Spec.Data.InstanceUUID)
-		case !slices.Contains(api.NovaIntents, intent):
-			logger.V(1).Info("skipping virtual machine creation, intent not triggered by Nova", "instanceUUID", requestData.Spec.Data.InstanceUUID, "intent", intent)
-		case schedReq.HypervisorFamily != api.HypervisorFamilyKVM:
-			logger.V(1).Info("skipping virtual machine creation, unsupported hypervisor type", "instanceUUID", requestData.Spec.Data.InstanceUUID)
-		default:
-			if upsertErr := httpAPI.vmHandler.Upsert(ctx, result, requestData, schedReq, intent); upsertErr != nil {
-				if httpAPI.featureGates.VirtualMachineCreationMandatory {
+		// VM-resource creation, also for failed schedulings so they can be
+		// debugged from the VM resource.
+		if httpAPI.shouldUpsertVM(logger, requestData, schedReq, intent) {
+			if upsertErr := httpAPI.vmHandler.Upsert(ctx, result, runErr, requestData, schedReq, intent); upsertErr != nil {
+				// Only a successful placement depends on its VM resource. A
+				// failed scheduling is answered the same way regardless.
+				placed := runErr == nil && result.TargetHost != nil
+				if placed && httpAPI.featureGates.VirtualMachineCreationMandatory {
 					return fmt.Errorf("failed to upsert virtual machine resource: %w", upsertErr)
 				}
-				// Non-fatal: the placement decision itself succeeded.
+				// Non-fatal: the placement decision itself stands.
 				logger.Error(upsertErr, "failed to upsert virtual machine resource", "instanceUUID", requestData.Spec.Data.InstanceUUID)
 			}
+		}
+		if runErr != nil {
+			return runErr
 		}
 		// Committed-resource tracking.
 		if httpAPI.featureGates.CommittedResourceTracking && !requestData.Options.SkipCommittedResourceTracking {

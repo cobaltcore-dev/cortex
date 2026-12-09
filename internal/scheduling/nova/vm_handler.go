@@ -32,30 +32,46 @@ type VirtualMachineHandler struct {
 	client.Client
 }
 
+// errNoValidHost is recorded on the VM's cortex spec when the pipeline ran but
+// no host survived it.
+var errNoValidHost = errors.New("no valid host found")
+
+// describeOutcome derives the scheduling error and explanation recorded on the
+// VM's cortex spec. The explanation is only available if the pipeline ran.
+func describeOutcome(result compute.PlacementResult, schedErr error) (schedulingError, explanation string) {
+	switch {
+	case schedErr != nil:
+		return schedErr.Error(), ""
+	case result.TargetHost == nil:
+		return errNoValidHost.Error(), lib.GenerateExplanation(&result, nil)
+	default:
+		return "", lib.GenerateExplanation(&result, nil)
+	}
+}
+
 // Upsert creates or patches the VirtualMachine resource described by the
-// scheduling result and request. Region and AZ are read from schedReq (resolved
+// scheduling outcome and request. Region and AZ are read from schedReq (resolved
 // up front); they are immutable on the CRD and only written on create. Mutable
 // fields (cortex spec, labels) are patched on updates. A human-readable
 // explanation of the result and the intent are recorded on the VM's cortex spec.
+// Failed schedulings are recorded as well: schedErr is set when the pipeline
+// could not run, and an empty result means no host survived the pipeline. In
+// both cases the scheduling error is written to the cortex spec, so failed
+// placements can be debugged from the VM resource.
 // Conditions are owned by the vm-operator and never written here.
-func (h *VirtualMachineHandler) Upsert(ctx context.Context, result compute.PlacementResult, request api.ExternalSchedulerRequest, schedReq compute.PlacementRequest, intent v1alpha1.SchedulingIntent) error {
+func (h *VirtualMachineHandler) Upsert(ctx context.Context, result compute.PlacementResult, schedErr error, request api.ExternalSchedulerRequest, schedReq compute.PlacementRequest, intent v1alpha1.SchedulingIntent) error {
 	log := ctrl.LoggerFrom(ctx)
-
-	if result.TargetHost == nil {
-		log.V(1).Info("skipping virtual machine upsert, no target host in result")
-		return nil
-	}
 
 	region, az := schedReq.Region, schedReq.AvailabilityZone
 	if region == "" || az == "" {
 		return fmt.Errorf("missing region or availability zone for virtual machine %q: region=%q az=%q", request.Spec.Data.InstanceUUID, region, az)
 	}
 
-	// The explanation is a VM-creation concern, so it is generated here from the
-	// pipeline result and recorded on the VM's cortex spec.
-	explanation := lib.GenerateExplanation(&result, nil)
-
-	targetHost := *result.TargetHost
+	schedulingError, explanation := describeOutcome(result, schedErr)
+	targetHost := ""
+	if result.TargetHost != nil {
+		targetHost = *result.TargetHost
+	}
 
 	// Start building up the virtual machine resource with metadata.
 	vm := &vmv1alpha1.VirtualMachine{}
@@ -126,9 +142,8 @@ func (h *VirtualMachineHandler) Upsert(ctx context.Context, result compute.Place
 
 	// Write the cortex spec (our scheduling result). The intent was resolved by
 	// the API layer (with a graceful fallback to CreateIntent for initial
-	// placements) and passed in. We only reach this point with a target host, so
-	// scheduling succeeded and SchedulingError stays empty.
-	vm.Spec.Cortex = &vmv1alpha1.CortexSpec{}
+	// placements) and passed in. SchedulingError is empty on success.
+	vm.Spec.Cortex = &vmv1alpha1.CortexSpec{SchedulingError: schedulingError}
 	for _, host := range result.OrderedHosts {
 		vm.Spec.Cortex.SchedulingCandidates = append(vm.Spec.Cortex.SchedulingCandidates, vmv1alpha1.HostRef{
 			APIVersion: hv1.GroupVersion.String(),
@@ -154,7 +169,7 @@ func (h *VirtualMachineHandler) Upsert(ctx context.Context, result compute.Place
 		if err := h.Create(ctx, vm); err != nil {
 			return fmt.Errorf("failed to create VM: %w", err)
 		}
-		log.Info("created virtual machine resource", "instanceUUID", vm.Name, "targetHost", targetHost, "intent", intent)
+		log.Info("created virtual machine resource", "instanceUUID", vm.Name, "targetHost", targetHost, "intent", intent, "schedulingError", schedulingError)
 		return nil
 	} else if err != nil {
 		return fmt.Errorf("error talking to apiserver: %w", err)
@@ -190,8 +205,8 @@ func (h *VirtualMachineHandler) Upsert(ctx context.Context, result compute.Place
 	}
 	vmInCluster.Spec.Cortex.SchedulingCandidates = vm.Spec.Cortex.SchedulingCandidates
 	vmInCluster.Spec.Cortex.SchedulingExplanation = vm.Spec.Cortex.SchedulingExplanation
-	// This scheduling succeeded, so clear any error left from a previous attempt.
-	vmInCluster.Spec.Cortex.SchedulingError = ""
+	// Overwrite any error left from a previous attempt (cleared on success).
+	vmInCluster.Spec.Cortex.SchedulingError = vm.Spec.Cortex.SchedulingError
 	// SchedulingTime marks a change of intent; only bump it when the intent
 	// actually transitioned, otherwise carry the existing timestamp forward.
 	if vmInCluster.Spec.Cortex.SchedulingIntent != vm.Spec.Cortex.SchedulingIntent {
@@ -203,6 +218,6 @@ func (h *VirtualMachineHandler) Upsert(ctx context.Context, result compute.Place
 	if err := h.Update(ctx, vmInCluster); err != nil {
 		return fmt.Errorf("failed to update VM: %w", err)
 	}
-	log.Info("updated virtual machine resource", "instanceUUID", vm.Name, "targetHost", targetHost, "intent", intent)
+	log.Info("updated virtual machine resource", "instanceUUID", vm.Name, "targetHost", targetHost, "intent", intent, "schedulingError", schedulingError)
 	return nil
 }

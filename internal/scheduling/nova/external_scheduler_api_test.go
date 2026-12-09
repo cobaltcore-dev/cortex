@@ -1024,3 +1024,86 @@ func TestNovaExternalScheduler_ResolvesAZForInitialPlacement(t *testing.T) {
 		t.Errorf("vm region/az = %q/%q, want region-9/az-9", vm.Spec.Region, vm.Spec.AZ)
 	}
 }
+
+// TestNovaExternalScheduler_RecordsFailedScheduling verifies that failed
+// schedulings are recorded on the VM resource: placements without a host as
+// well as pipeline errors.
+func TestNovaExternalScheduler_RecordsFailedScheduling(t *testing.T) {
+	targetHost := "compute-x"
+	tests := []struct {
+		name      string
+		readOnly  bool
+		result    compute.PlacementResult
+		runErr    error
+		wantCode  int
+		wantVM    bool
+		wantError string
+	}{
+		{
+			name:      "no host found",
+			wantCode:  http.StatusOK,
+			wantVM:    true,
+			wantError: errNoValidHost.Error(),
+		},
+		{
+			name:      "pipeline error",
+			runErr:    errors.New("pipeline step failed"),
+			wantCode:  http.StatusInternalServerError,
+			wantVM:    true,
+			wantError: "pipeline step failed",
+		},
+		{
+			name:     "successful placement",
+			result:   compute.PlacementResult{TargetHost: &targetHost, OrderedHosts: []string{targetHost}},
+			wantCode: http.StatusOK,
+			wantVM:   true,
+		},
+		{
+			name:     "read-only request",
+			readOnly: true,
+			runErr:   errors.New("pipeline step failed"),
+			wantCode: http.StatusInternalServerError,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fakeClient := fake.NewClientBuilder().WithScheme(vmTestScheme(t)).Build()
+			api := &httpAPI{
+				monitor: scheduling.NewSchedulerMonitor(),
+				scheduler: &mockRunner{runFunc: func(ctx context.Context, req compute.PlacementRequest, post compute.PostHook) (compute.PlacementResult, error) {
+					return tt.result, post(ctx, req, tt.result, tt.runErr)
+				}},
+				vmHandler:    &VirtualMachineHandler{Client: fakeClient},
+				azResolver:   &stubAZResolver{region: "region-1", az: "az-1"},
+				featureGates: FeatureGates{VirtualMachineCreation: true, VirtualMachineCreationMandatory: true},
+			}
+			reqData := novaapi.ExternalSchedulerRequest{}
+			reqData.Spec.Data.InstanceUUID = "vm-failed-1"
+			reqData.Spec.Data.Flavor.Data.ExtraSpecs = map[string]string{"capabilities:hypervisor_type": "QEMU"}
+			reqData.Options.ReadOnly = tt.readOnly
+			body, err := json.Marshal(reqData)
+			if err != nil {
+				t.Fatalf("marshal: %v", err)
+			}
+			w := httptest.NewRecorder()
+			api.NovaExternalScheduler(w, httptest.NewRequest(http.MethodPost, "/scheduler/nova/external", bytes.NewReader(body)))
+			if w.Code != tt.wantCode {
+				t.Fatalf("status = %d, want %d (body: %s)", w.Code, tt.wantCode, w.Body.String())
+			}
+			vm := &vmopv1alpha1.VirtualMachine{}
+			err = fakeClient.Get(context.Background(), client.ObjectKey{Name: "vm-failed-1"}, vm)
+			if !tt.wantVM {
+				if err == nil {
+					t.Fatal("expected no vm to be recorded")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("get vm: %v", err)
+			}
+			if vm.Spec.Cortex.SchedulingError != tt.wantError {
+				t.Errorf("schedulingError = %q, want %q", vm.Spec.Cortex.SchedulingError, tt.wantError)
+			}
+		})
+	}
+}
