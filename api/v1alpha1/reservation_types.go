@@ -102,10 +102,6 @@ type CommittedResourceAllocation struct {
 	// Resources consumed by this workload.
 	// +kubebuilder:validation:Required
 	Resources map[hv1.ResourceName]resource.Quantity `json:"resources"`
-
-	// Deprecated: CreationTimestamp is no longer populated. Will be removed once old pods are fully rolled out.
-	// +kubebuilder:validation:Optional
-	CreationTimestamp metav1.Time `json:"creationTimestamp,omitempty"`
 }
 
 // CommittedResourceReservationSpec defines the spec fields specific to committed resource reservations.
@@ -133,30 +129,11 @@ type CommittedResourceReservationSpec struct {
 	// +kubebuilder:validation:Optional
 	Creator string `json:"creator,omitempty"`
 
-	// ParentGeneration is the Generation of the CommittedResource CRD at the time this
-	// reservation was last written by the CommittedResource controller. The Reservation
-	// controller echoes it to Status.CommittedResourceReservation.ObservedParentGeneration
-	// once it has processed the reservation, allowing the CR controller to wait until
-	// all child reservations are up-to-date before accepting.
-	// Zero means the field is not set (syncer-created reservations, no parent CR).
-	//
-	// Deprecated: replaced by conditions[Ready].ObservedGeneration signaling. Will be removed once old pods are fully rolled out.
-	// +kubebuilder:validation:Optional
-	ParentGeneration int64 `json:"parentGeneration,omitempty"`
-
 	// PrimaryResource is the resource dimension that drives allocation tracking
 	// (e.g. hv1.ResourceMemory for memory commitments). Other dimensions in
 	// alloc.Resources are recorded for bookkeeping but do not gate allocation decisions.
 	// +kubebuilder:validation:Optional
 	PrimaryResource hv1.ResourceName `json:"primaryResource,omitempty"`
-
-	// Allocations maps workload identifiers to their allocation details.
-	// Key: Workload UUID (VM UUID for Nova, Pod UID for Pods, Machine UID for IronCore, etc.)
-	// Value: allocation state and metadata
-	//
-	// Deprecated: use status.committedResourceReservation.allocation instead. Will be removed once old pods are fully rolled out.
-	// +kubebuilder:validation:Optional
-	Allocations map[string]CommittedResourceAllocation `json:"allocations,omitempty"`
 }
 
 // MatchesGroup reports whether the reservation targets the given project and resource group.
@@ -303,14 +280,6 @@ const (
 
 // CommittedResourceReservationStatus defines the status fields specific to committed resource reservations.
 type CommittedResourceReservationStatus struct {
-	// ObservedParentGeneration is the Spec.CommittedResourceReservation.ParentGeneration value
-	// that this Reservation controller last processed. When it matches ParentGeneration in spec,
-	// the CR controller knows this reservation is up-to-date for the current CR spec version.
-	//
-	// Deprecated: replaced by conditions[Ready].ObservedGeneration signaling. Will be removed once old pods are fully rolled out.
-	// +kubebuilder:validation:Optional
-	ObservedParentGeneration int64 `json:"observedParentGeneration,omitempty"`
-
 	// Allocation maps workload identifiers to their allocation details.
 	// Key: workload UUID (vmUUID for virtual machines)
 	// Value: allocation details including resource consumption and object reference.
