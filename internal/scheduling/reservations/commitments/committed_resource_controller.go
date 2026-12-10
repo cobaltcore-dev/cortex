@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"time"
 
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -337,7 +338,8 @@ func (r *CommittedResourceController) reconcileCommitted(ctx context.Context, lo
 			if elapsed := time.Since(latest.Status.LastAllocationImprovementAt.Time); elapsed < interval {
 				remaining := interval - elapsed
 				logger.V(2).Info("allocation improvement pass skipped (cooldown)", "remaining", remaining)
-				return ctrl.Result{RequeueAfter: remaining}, nil
+				jitter := time.Duration(rand.Int64N(int64(interval / 10))) //nolint:gosec // non-cryptographic randomness is fine for jitter
+				return ctrl.Result{RequeueAfter: remaining + jitter}, nil
 			}
 		}
 		now := metav1.Now()

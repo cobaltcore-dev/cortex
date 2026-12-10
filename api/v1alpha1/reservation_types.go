@@ -70,6 +70,9 @@ const (
 	// This label is present on all reservations to enable type-based filtering.
 	LabelReservationType = "reservations.cortex.cloud/type"
 
+	// LabelCommitmentID identifies the CommittedResource that owns this reservation slot.
+	LabelCommitmentID = "reservations.cortex.cloud/commitment-id"
+
 	// Reservation type label values
 	ReservationTypeLabelCommittedResource = "committed-resource"
 	ReservationTypeLabelFailover          = "failover"

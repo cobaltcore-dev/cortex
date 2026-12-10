@@ -99,8 +99,9 @@ func TestFromReservations_SumsMemoryCorrectly(t *testing.T) {
 					hv1.ResourceMemory: *resource.NewQuantity(8*1024*1024*1024, resource.BinarySI), // 8 GiB
 				},
 				CommittedResourceReservation: &v1alpha1.CommittedResourceReservationSpec{
-					ProjectID:     "project-1",
-					ResourceGroup: "test-group",
+					ProjectID:      "project-1",
+					ResourceGroup:  "test-group",
+					CommitmentUUID: "abc123",
 				},
 			},
 		},
@@ -113,8 +114,9 @@ func TestFromReservations_SumsMemoryCorrectly(t *testing.T) {
 					hv1.ResourceMemory: *resource.NewQuantity(16*1024*1024*1024, resource.BinarySI), // 16 GiB
 				},
 				CommittedResourceReservation: &v1alpha1.CommittedResourceReservationSpec{
-					ProjectID:     "project-1",
-					ResourceGroup: "test-group",
+					ProjectID:      "project-1",
+					ResourceGroup:  "test-group",
+					CommitmentUUID: "abc123",
 				},
 			},
 		},
@@ -161,8 +163,9 @@ func TestFromReservations_SkipsInconsistentFlavorGroup(t *testing.T) {
 					hv1.ResourceMemory: *resource.NewQuantity(8*1024*1024*1024, resource.BinarySI),
 				},
 				CommittedResourceReservation: &v1alpha1.CommittedResourceReservationSpec{
-					ProjectID:     "project-1",
-					ResourceGroup: "test-group",
+					ProjectID:      "project-1",
+					ResourceGroup:  "test-group",
+					CommitmentUUID: "abc123",
 				},
 			},
 		},
@@ -175,8 +178,9 @@ func TestFromReservations_SkipsInconsistentFlavorGroup(t *testing.T) {
 					hv1.ResourceMemory: *resource.NewQuantity(16*1024*1024*1024, resource.BinarySI),
 				},
 				CommittedResourceReservation: &v1alpha1.CommittedResourceReservationSpec{
-					ProjectID:     "project-1",
-					ResourceGroup: "wrong-group", // Different flavor group
+					ProjectID:      "project-1",
+					ResourceGroup:  "wrong-group", // Different flavor group
+					CommitmentUUID: "abc123",
 				},
 			},
 		},
@@ -203,8 +207,9 @@ func TestFromReservations_MixedCommitmentUUIDs(t *testing.T) {
 			},
 			Spec: v1alpha1.ReservationSpec{
 				CommittedResourceReservation: &v1alpha1.CommittedResourceReservationSpec{
-					ProjectID:     "project-1",
-					ResourceGroup: "test-group",
+					ProjectID:      "project-1",
+					ResourceGroup:  "test-group",
+					CommitmentUUID: "abc123",
 				},
 			},
 		},
@@ -214,8 +219,9 @@ func TestFromReservations_MixedCommitmentUUIDs(t *testing.T) {
 			},
 			Spec: v1alpha1.ReservationSpec{
 				CommittedResourceReservation: &v1alpha1.CommittedResourceReservationSpec{
-					ProjectID:     "project-1",
-					ResourceGroup: "test-group",
+					ProjectID:      "project-1",
+					ResourceGroup:  "test-group",
+					CommitmentUUID: "xyz789", // Different commitment UUID
 				},
 			},
 		},
