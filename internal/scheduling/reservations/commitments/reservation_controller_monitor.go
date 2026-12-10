@@ -7,8 +7,8 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 )
 
-// ReservationControllerMonitor reports per-host over-subscription violations
-// detected by the CommitmentReservationController.
+// ReservationControllerMonitor reports per-host overload conditions
+// detected by the HostOversubscriptionController.
 type ReservationControllerMonitor struct {
 	oversubscribed *prometheus.GaugeVec
 	slotsEvicted   *prometheus.CounterVec
@@ -17,13 +17,13 @@ type ReservationControllerMonitor struct {
 func NewReservationControllerMonitor() ReservationControllerMonitor {
 	return ReservationControllerMonitor{
 		oversubscribed: prometheus.NewGaugeVec(prometheus.GaugeOpts{
-			Name: "cortex_committed_resource_host_oversubscribed",
-			Help: "Excess resource units by which a host's reservation blocks + VM allocations exceed its effective capacity. " +
-				"Non-zero when the host is over-subscribed and unresolvable via unallocated slot eviction.",
+			Name: "cortex_nova_host_overload",
+			Help: "Excess resource units by which a host's VM allocations and reservation blocks exceed its effective capacity. " +
+				"Non-zero while the host is overloaded; the oversubscription controller attempts remediation via slot eviction.",
 		}, []string{"host", "az", "resource"}),
 		slotsEvicted: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "cortex_committed_resource_host_oversubscribed_evicted_reservations_total",
-			Help: "Total number of reservation slots evicted by the oversubscription controller. " +
+			Help: "Total number of CR reservation slots evicted by the oversubscription controller. " +
 				"A sustained increase indicates recurring oversubscription events in an AZ.",
 		}, []string{"az"}),
 	}
