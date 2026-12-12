@@ -3,6 +3,6 @@ name: cortex-shim
 description: A Helm chart to distribute cortex shims.
 type: application
 version: 0.1.45
-appVersion: "sha-05d0f23e"
+appVersion: "sha-432c2561"
 icon: "https://example.com/icon.png"
 dependencies: []
