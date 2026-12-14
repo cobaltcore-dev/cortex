@@ -27,6 +27,15 @@
     {
       "customType": "regex",
       "managerFilePatterns": [
+        "/^Tiltfile$/"
+      ],
+      "matchStrings": ["cert_manager_version = '(?<currentValue>v[\\d.]+)'"],
+      "depNameTemplate": "cert-manager/cert-manager",
+      "datasourceTemplate": "github-releases"
+    },
+    {
+      "customType": "regex",
+      "managerFilePatterns": [
         "/^Makefile$/"
       ],
       "matchStrings": ["CONTROLLER_TOOLS_VERSION \\?= (?<currentValue>v[\\d.]+)"],

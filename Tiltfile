@@ -132,10 +132,24 @@ local('kubectl wait --namespace cert-manager --for=condition=available deploymen
 
 ########### Dependency CRDs
 # Make sure the local cluster is running if you are running into startup issues here.
-# Pinned SHAs must match the versions in go.mod.
-url = 'https://raw.githubusercontent.com/cobaltcore-dev/openstack-hypervisor-operator/c9a41e64eb44490c816ef54844ef1ec19ad5ba06/charts/openstack-hypervisor-operator/crds/kvm.cloud.sap_hypervisors.yaml'
+# Versions are read from go.mod so they stay in sync automatically when Renovate bumps those deps.
+def go_mod_version(module):
+    for line in str(read_file('go.mod')).split('\n'):
+        line = line.strip()
+        if line.startswith(module + ' '):
+            version = line.split()[1]
+            parts = version.split('-')
+            if len(parts) == 3:
+                return parts[2]  # pseudo-version: extract commit SHA
+            return version       # proper semver tag: use as-is
+    fail('Module ' + module + ' not found in go.mod')
+
+hypervisor_version = go_mod_version('github.com/cobaltcore-dev/openstack-hypervisor-operator')
+vm_op_version = go_mod_version('github.com/cobaltcore-dev/vm-operator')
+
+url = 'https://raw.githubusercontent.com/cobaltcore-dev/openstack-hypervisor-operator/' + hypervisor_version + '/charts/openstack-hypervisor-operator/crds/kvm.cloud.sap_hypervisors.yaml'
 local('curl -L ' + url + ' | kubectl apply -f -')
-url = 'https://raw.githubusercontent.com/cobaltcore-dev/vm-operator/4876b6fc19aa/dist/files/crds/cobaltcore.cloud_virtualmachines.yaml'
+url = 'https://raw.githubusercontent.com/cobaltcore-dev/vm-operator/' + vm_op_version + '/dist/files/crds/cobaltcore.cloud_virtualmachines.yaml'
 local('curl -L ' + url + ' | kubectl apply -f -')
 
 ########### Cortex Manager & CRDs
