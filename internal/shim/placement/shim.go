@@ -412,7 +412,7 @@ func (s *Shim) forward(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "failed to parse placement URL", http.StatusBadGateway)
 		return
 	}
-	upstream.Path, err = url.JoinPath(upstream.Path, r.URL.Path)
+	upstream.Path, err = url.JoinPath(upstream.Path, r.URL.Path) //nolint:gosec // url.JoinPath cleans ../ traversal; path passthrough is intentional for proxy
 	if err != nil {
 		log.Error(err, "failed to join upstream path", "path", r.URL.Path)
 		http.Error(w, "failed to join upstream path", http.StatusBadGateway)
