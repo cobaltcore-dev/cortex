@@ -20,9 +20,9 @@ import (
 	"github.com/sapcc/go-api-declarations/liquid"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 )
 
 // idxProjectQuotaByProjectID is the field index key used to look up ProjectQuota CRDs by project ID.
@@ -156,59 +156,32 @@ func (api *HTTPAPI) HandleQuota(w http.ResponseWriter, r *http.Request) {
 		activeAZs[az] = true
 		crdName := projectQuotaCRDName(projectID, az)
 
+		var opResult controllerutil.OperationResult
 		err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
-			var existing v1alpha1.ProjectQuota
-			getErr := api.client.Get(ctx, client.ObjectKey{Name: crdName}, &existing)
-			if getErr != nil {
-				if !apierrors.IsNotFound(getErr) {
-					return getErr
+			pq := &v1alpha1.ProjectQuota{
+				ObjectMeta: metav1.ObjectMeta{Name: crdName},
+			}
+			var upsertErr error
+			opResult, upsertErr = controllerutil.CreateOrUpdate(ctx, api.client, pq, func() error {
+				pq.Spec.ProjectID = projectID
+				pq.Spec.AvailabilityZone = az
+				pq.Spec.Quota = azQuota
+				if projectName != "" {
+					pq.Spec.ProjectName = projectName
 				}
-				// Not found -- create new
-				pq := &v1alpha1.ProjectQuota{
-					ObjectMeta: metav1.ObjectMeta{
-						Name: crdName,
-					},
-					Spec: v1alpha1.ProjectQuotaSpec{
-						ProjectID:        projectID,
-						ProjectName:      projectName,
-						DomainID:         domainID,
-						DomainName:       domainName,
-						AvailabilityZone: az,
-						Quota:            azQuota,
-					},
+				if domainID != "" {
+					pq.Spec.DomainID = domainID
 				}
-				if createErr := api.client.Create(ctx, pq); createErr != nil {
-					// If another request just created it, surface as a conflict so
-					// RetryOnConflict re-runs the closure and falls into the update branch.
-					if apierrors.IsAlreadyExists(createErr) {
-						return apierrors.NewConflict(
-							schema.GroupResource{Group: "cortex.cloud", Resource: "projectquotas"},
-							crdName, createErr,
-						)
-					}
-					return createErr
+				if domainName != "" {
+					pq.Spec.DomainName = domainName
 				}
-				log.V(1).Info("created ProjectQuota", "name", crdName, "projectID", projectID, "az", az, "resources", len(azQuota))
 				return nil
-			}
-
-			// Update existing (re-fetched on each retry to get fresh resourceVersion)
-			existing.Spec.Quota = azQuota
-			if projectName != "" {
-				existing.Spec.ProjectName = projectName
-			}
-			if domainID != "" {
-				existing.Spec.DomainID = domainID
-			}
-			if domainName != "" {
-				existing.Spec.DomainName = domainName
-			}
-			if updateErr := api.client.Update(ctx, &existing); updateErr != nil {
-				return updateErr
-			}
-			log.V(1).Info("updated ProjectQuota", "name", crdName, "projectID", projectID, "az", az, "resources", len(azQuota))
-			return nil
+			})
+			return upsertErr
 		})
+		if opResult != controllerutil.OperationResultNone {
+			log.V(1).Info("upserted ProjectQuota", "name", crdName, "projectID", projectID, "az", az, "resources", len(azQuota), "result", opResult)
+		}
 		if err != nil {
 			// If no cluster is configured for this AZ, skip it gracefully.
 			// This happens in multi-AZ setups where quota info is received for

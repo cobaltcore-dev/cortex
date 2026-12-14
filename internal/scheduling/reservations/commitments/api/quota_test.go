@@ -473,6 +473,125 @@ func TestHandleQuota_QuotaServedAvailabilityZones(t *testing.T) {
 	}
 }
 
+// TestHandleQuota_NoWriteOnUnchangedQuota verifies that a second PUT only writes to the API
+// server (resourceVersion changes) when spec values actually differ.
+func TestHandleQuota_NoWriteOnUnchangedQuota(t *testing.T) {
+	projectID := "project-noop"
+	path := "/commitments/v1/projects/" + projectID + "/quota"
+	baseMeta := liquid.ProjectMetadata{
+		UUID: projectID, Name: "my-project",
+		Domain: liquid.DomainMetadata{UUID: "domain-1", Name: "my-domain"},
+	}
+	twoResources := map[liquid.ResourceName]liquid.ResourceQuotaRequest{
+		"hw_version_hana_1_ram": {PerAZ: map[liquid.AvailabilityZone]liquid.AZResourceQuotaRequest{"az-a": {Quota: 100}}},
+		"hw_version_hana_2_ram": {PerAZ: map[liquid.AvailabilityZone]liquid.AZResourceQuotaRequest{"az-a": {Quota: 50}}},
+	}
+
+	makeReq := func(resources map[liquid.ResourceName]liquid.ResourceQuotaRequest, meta liquid.ProjectMetadata) liquid.ServiceQuotaRequest {
+		r := liquid.ServiceQuotaRequest{Resources: resources}
+		r.ProjectMetadata = option.Some(meta)
+		return r
+	}
+	singleRes := func(quota uint64) map[liquid.ResourceName]liquid.ResourceQuotaRequest {
+		return map[liquid.ResourceName]liquid.ResourceQuotaRequest{
+			"hw_version_hana_1_ram": {PerAZ: map[liquid.AvailabilityZone]liquid.AZResourceQuotaRequest{
+				"az-a": {Quota: quota},
+			}},
+		}
+	}
+	tests := []struct {
+		name        string
+		first       liquid.ServiceQuotaRequest
+		second      liquid.ServiceQuotaRequest
+		expectWrite bool
+	}{
+		{
+			name:        "NoWrite_IdenticalQuota",
+			first:       makeReq(singleRes(100), baseMeta),
+			second:      makeReq(singleRes(100), baseMeta),
+			expectWrite: false,
+		},
+		{
+			name:        "NoWrite_MultipleResourcesIdentical",
+			first:       makeReq(twoResources, baseMeta),
+			second:      makeReq(twoResources, baseMeta),
+			expectWrite: false,
+		},
+		{
+			name:        "Write_QuotaChanged",
+			first:       makeReq(singleRes(100), baseMeta),
+			second:      makeReq(singleRes(200), baseMeta),
+			expectWrite: true,
+		},
+		{
+			name:  "Write_OneOfMultipleResourcesChanged",
+			first: makeReq(twoResources, baseMeta),
+			second: makeReq(map[liquid.ResourceName]liquid.ResourceQuotaRequest{
+				"hw_version_hana_1_ram": {PerAZ: map[liquid.AvailabilityZone]liquid.AZResourceQuotaRequest{"az-a": {Quota: 100}}},
+				"hw_version_hana_2_ram": {PerAZ: map[liquid.AvailabilityZone]liquid.AZResourceQuotaRequest{"az-a": {Quota: 99}}},
+			}, baseMeta),
+			expectWrite: true,
+		},
+		{
+			name:        "Write_ProjectNameChanged",
+			first:       makeReq(singleRes(100), baseMeta),
+			second:      makeReq(singleRes(100), liquid.ProjectMetadata{UUID: projectID, Name: "new-name", Domain: baseMeta.Domain}),
+			expectWrite: true,
+		},
+		{
+			name:        "Write_DomainIDChanged",
+			first:       makeReq(singleRes(100), baseMeta),
+			second:      makeReq(singleRes(100), liquid.ProjectMetadata{UUID: projectID, Name: baseMeta.Name, Domain: liquid.DomainMetadata{UUID: "domain-2", Name: baseMeta.Domain.Name}}),
+			expectWrite: true,
+		},
+		{
+			name:        "Write_DomainNameChanged",
+			first:       makeReq(singleRes(100), baseMeta),
+			second:      makeReq(singleRes(100), liquid.ProjectMetadata{UUID: projectID, Name: baseMeta.Name, Domain: liquid.DomainMetadata{UUID: baseMeta.Domain.UUID, Name: "new-domain"}}),
+			expectWrite: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			scheme := newTestScheme(t)
+			knowledge := quotaTestKnowledge1GiB(t)
+			k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(knowledge).Build()
+			httpAPI := NewAPI(k8sClient)
+
+			sendPUT := func(quotaReq liquid.ServiceQuotaRequest) {
+				t.Helper()
+				body := marshalQuotaReq(t, quotaReq)
+				r := httptest.NewRequest(http.MethodPut, path, bytes.NewReader(body))
+				w := httptest.NewRecorder()
+				httpAPI.HandleQuota(w, r)
+				if w.Code != http.StatusNoContent {
+					t.Fatalf("expected 204, got %d: %s", w.Code, w.Body.String())
+				}
+			}
+
+			sendPUT(tc.first)
+
+			crdName := projectQuotaCRDName(projectID, "az-a")
+			var pq v1alpha1.ProjectQuota
+			if err := k8sClient.Get(context.Background(), client.ObjectKey{Name: crdName}, &pq); err != nil {
+				t.Fatalf("expected ProjectQuota after first PUT: %v", err)
+			}
+			rvAfterCreate := pq.ResourceVersion
+
+			sendPUT(tc.second)
+
+			if err := k8sClient.Get(context.Background(), client.ObjectKey{Name: crdName}, &pq); err != nil {
+				t.Fatalf("expected ProjectQuota after second PUT: %v", err)
+			}
+			wrote := pq.ResourceVersion != rvAfterCreate
+			if wrote != tc.expectWrite {
+				t.Errorf("expectWrite=%v but wrote=%v (rv: %s → %s)", tc.expectWrite, wrote, rvAfterCreate, pq.ResourceVersion)
+			}
+		})
+	}
+}
+
 // noClusterClient wraps a client and returns NoClusterMatchedError on Create
 // for objects whose name contains a specific AZ suffix.
 type noClusterClient struct {
