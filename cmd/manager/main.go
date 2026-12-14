@@ -693,16 +693,24 @@ func main() {
 			}
 		}
 
-		if commitmentsConfig.ReservationController.EnableOversubscriptionCheck {
-			reservationControllerMonitor := commitments.NewReservationControllerMonitor()
-			metrics.Registry.MustRegister(&reservationControllerMonitor)
+		if commitmentsConfig.ReservationController.EnableOversubscriptionCheck ||
+			commitmentsConfig.ReservationController.EnableHostLocalAllocation {
+			// The monitor is only written by the oversubscription path, so register it only when
+			// that check is enabled; the host-local pass runs without it (nil Monitor).
+			var reservationControllerMonitor *commitments.ReservationControllerMonitor
+			if commitmentsConfig.ReservationController.EnableOversubscriptionCheck {
+				m := commitments.NewReservationControllerMonitor()
+				metrics.Registry.MustRegister(&m)
+				reservationControllerMonitor = &m
+			}
 
-			if err := (&commitments.HostOversubscriptionController{
-				Client:  multiclusterClient,
-				Conf:    commitmentsConfig.ReservationController,
-				Monitor: &reservationControllerMonitor,
+			if err := (&commitments.HostReservationController{
+				Client:   multiclusterClient,
+				Conf:     commitmentsConfig.ReservationController,
+				Monitor:  reservationControllerMonitor,
+				VMSource: commitmentsVMSource,
 			}).SetupWithManager(mgr, multiclusterClient); err != nil {
-				setupLog.Error(err, "unable to create controller", "controller", "HostOversubscription")
+				setupLog.Error(err, "unable to create controller", "controller", "HostReservation")
 				os.Exit(1)
 			}
 		}

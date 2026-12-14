@@ -72,15 +72,16 @@ type ReservationControllerConfig struct {
 	// to a value shorter than the grace period without affecting normal reconcile cadence.
 	// Defaults to 30s.
 	OversubscriptionMinCheckInterval metav1.Duration `json:"oversubscriptionMinCheckInterval,omitempty"`
-	// EnableOversubscriptionCheck enables the HostOversubscriptionController, which watches
-	// Hypervisor objects and detects committed-resource oversubscription.
-	// When false, the controller is not wired up and no oversubscription detection runs.
+	// EnableOversubscriptionCheck enables the oversubscription detection path of the host, considering
+	// VMs and reservations.
 	EnableOversubscriptionCheck bool `json:"enableOversubscriptionCheck,omitempty"`
 	// EnableOversubscriptionReservationEviction controls whether the oversubscription controller
-	// actively evicts reservation slots when a host is over-subscribed.
-	// When false, violations are detected and exposed via metrics but no eviction is performed.
-	// Has no effect when EnableOversubscriptionCheck is false.
+	// actively evicts CR reservation slots when a host is over-subscribed.
 	EnableOversubscriptionReservationEviction bool `json:"enableOversubscriptionReservationEviction,omitempty"`
+	// EnableHostLocalAllocation enables the reactive host-local allocation matching pass in the
+	// reconciler: when a VM arrives on (or leaves) a host, check all the matching reservations on
+	// the host for possible allocation improvements, and annotate slots with VMs.
+	EnableHostLocalAllocation bool `json:"enableHostLocalAllocation,omitempty"`
 	// PipelineDefault is the fallback pipeline when no FlavorGroupPipelines entry matches.
 	PipelineDefault string `json:"pipelineDefault"`
 	// FlavorGroupPipelines maps flavor group IDs to pipeline names; "*" acts as catch-all.
@@ -130,8 +131,9 @@ type CommittedResourceControllerConfig struct {
 	NoHostsFoundTTL metav1.Duration `json:"noHostsFoundTTL,omitempty"`
 
 	// AllocationImprovementInterval is the minimum time between consecutive allocation improvement
-	// passes for the same CommittedResource. Maps to the allocationsResizingReconcileInterval helm value.
-	// 0 disables the improvement pass entirely.
+	// passes for the same CommittedResource, and doubles as the on/off switch: a zero value disables
+	// the periodic global improvement pass entirely. The pass additionally requires a configured
+	// VMSource. Maps to the allocationsResizingReconcileInterval helm value.
 	AllocationImprovementInterval metav1.Duration `json:"allocationsResizingReconcileInterval,omitempty"`
 
 	// FlavorGroupResourceConfig maps flavor group IDs to resource flag configs; "*" acts as catch-all.

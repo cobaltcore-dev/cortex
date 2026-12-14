@@ -529,22 +529,36 @@ func (r *CommitmentReservationController) reconcileAllocations(ctx context.Conte
 		}
 	}
 
-	// Single status patch.
+	// Single status patch. Skip it when allocations have not changed
 	old := res.DeepCopy()
-	// Skip the status patch when allocations have not changed.
 	if apiequality.Semantic.DeepEqual(res.Status.CommittedResourceReservation.Allocation, newStatusAllocations) {
 		logger.V(1).Info("reconciled allocations, nothing has changed")
-		return nil
-	}
-	res.Status.CommittedResourceReservation.Allocation = newStatusAllocations
-	if err := r.Status().Patch(ctx, res, client.MergeFrom(old)); err != nil {
-		if client.IgnoreNotFound(err) == nil {
-			logger.Info("reservation not found, nothing to patch, probably deleted in the meantime", "reservation", res.Name)
-			return nil
+	} else {
+		res.Status.CommittedResourceReservation.Allocation = newStatusAllocations
+		if err := r.Status().Patch(ctx, res, client.MergeFrom(old)); err != nil {
+			if client.IgnoreNotFound(err) == nil {
+				logger.Info("reservation not found, nothing to patch, probably deleted in the meantime", "reservation", res.Name)
+				return nil
+			}
+			return fmt.Errorf("failed to patch reservation status: %w", err)
 		}
-		return fmt.Errorf("failed to patch reservation status: %w", err)
+		logger.V(1).Info("reconciled allocations", "remainingSpare", remainingSpare, "statusAllocations", len(newStatusAllocations))
 	}
-	logger.V(1).Info("reconciled allocations", "remainingSpare", remainingSpare, "statusAllocations", len(newStatusAllocations))
+
+	// Clear the candidate annotation after processing — always when present, regardless of whether it was used/confirmed
+	// This keeps the annotation trigger working, even for the very same VM being proposed
+	if _, ok := res.Annotations[v1alpha1.AnnotationCandidateAllocation]; ok {
+		metaOld := res.DeepCopy()
+		delete(res.Annotations, v1alpha1.AnnotationCandidateAllocation)
+		if err := r.Patch(ctx, res, client.MergeFrom(metaOld)); err != nil {
+			if client.IgnoreNotFound(err) == nil {
+				logger.Info("reservation not found, nothing to patch, probably deleted in the meantime", "reservation", res.Name)
+				return nil
+			}
+			return fmt.Errorf("failed to clear candidate allocation annotation: %w", err)
+		}
+		logger.V(1).Info("cleared candidate allocation annotation", "reservation", res.Name)
+	}
 	return nil
 }
 
@@ -737,11 +751,21 @@ var commitmentReservationPredicate = predicate.Funcs{
 		return res.Spec.Type == v1alpha1.ReservationTypeCommittedResource
 	},
 	UpdateFunc: func(e event.UpdateEvent) bool {
-		res, ok := e.ObjectNew.(*v1alpha1.Reservation)
+		newRes, ok := e.ObjectNew.(*v1alpha1.Reservation)
+		if !ok || newRes.Spec.Type != v1alpha1.ReservationTypeCommittedResource {
+			return false
+		}
+		oldRes, ok := e.ObjectOld.(*v1alpha1.Reservation)
 		if !ok {
 			return false
 		}
-		return res.Spec.Type == v1alpha1.ReservationTypeCommittedResource
+		// only setting the annotation to some new value (and not clearing it) triggers
+		oldAnn := oldRes.Annotations[v1alpha1.AnnotationCandidateAllocation]
+		newAnn := newRes.Annotations[v1alpha1.AnnotationCandidateAllocation]
+		if oldAnn == newAnn {
+			return true
+		}
+		return newAnn != ""
 	},
 	DeleteFunc: func(e event.DeleteEvent) bool {
 		res, ok := e.Object.(*v1alpha1.Reservation)

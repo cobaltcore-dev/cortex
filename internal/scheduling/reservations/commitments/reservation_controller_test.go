@@ -276,6 +276,17 @@ func TestReconcileAllocations(t *testing.T) {
 			},
 			wantAllocKeys: []string{"vm-new-candidate"},
 			wantObjectRef: map[string]string{"vm-new-candidate": "vm-new-candidate"},
+			// (a) candidate confirmed into allocation → annotation must be cleared afterwards.
+			extraCheck: func(t *testing.T, k8sClient client.Client) {
+				t.Helper()
+				var updated v1alpha1.Reservation
+				if err := k8sClient.Get(context.Background(), client.ObjectKey{Name: "res-candidate"}, &updated); err != nil {
+					t.Fatalf("get res-candidate: %v", err)
+				}
+				if _, ok := updated.Annotations[v1alpha1.AnnotationCandidateAllocation]; ok {
+					t.Errorf("candidate annotation should be cleared after confirmation, still present")
+				}
+			},
 		},
 		{
 			// S02: min taken per resource dimension; slot caps cpu even though VM has more.
@@ -340,6 +351,18 @@ func TestReconcileAllocations(t *testing.T) {
 			}),
 			vms:            map[string]*reservations.VM{"vm-wrong-host": memVM("vm-wrong-host", "host-2", 8)},
 			wantAbsentKeys: []string{"vm-wrong-host"},
+			// (b) candidate present but NOT confirmable (wrong host) → annotation still cleared,
+			// even though allocations did not change (exercises the "nothing changed" path).
+			extraCheck: func(t *testing.T, k8sClient client.Client) {
+				t.Helper()
+				var updated v1alpha1.Reservation
+				if err := k8sClient.Get(context.Background(), client.ObjectKey{Name: "slot-a"}, &updated); err != nil {
+					t.Fatalf("get slot-a: %v", err)
+				}
+				if _, ok := updated.Annotations[v1alpha1.AnnotationCandidateAllocation]; ok {
+					t.Errorf("candidate annotation should be cleared even when not confirmed, still present")
+				}
+			},
 		},
 		{
 			// S05: Previously confirmed VM disappears from VMSource — removed.
@@ -1112,6 +1135,67 @@ func TestHvCapacityChangePredicate(t *testing.T) {
 				t.Errorf("hvCapacityChangePredicate.UpdateFunc = %v, want %v", got, tt.wantFire)
 			}
 		})
+	}
+}
+
+func TestCommitmentReservationPredicate(t *testing.T) {
+	crRes := func(ann string, mutate func(*v1alpha1.Reservation)) *v1alpha1.Reservation {
+		r := &v1alpha1.Reservation{
+			Spec: v1alpha1.ReservationSpec{Type: v1alpha1.ReservationTypeCommittedResource},
+		}
+		if ann != "" {
+			r.Annotations = map[string]string{v1alpha1.AnnotationCandidateAllocation: ann}
+		}
+		if mutate != nil {
+			mutate(r)
+		}
+		return r
+	}
+
+	tests := []struct {
+		name     string
+		old      *v1alpha1.Reservation
+		new      *v1alpha1.Reservation
+		wantFire bool
+	}{
+		{"candidate set → empty (our own clear) → skip", crRes("vm-a", nil), crRes("", nil), false},
+		{"candidate empty → set (proposal) → fire", crRes("", nil), crRes("vm-a", nil), true},
+		{"candidate set → different (re-proposal) → fire", crRes("vm-a", nil), crRes("vm-b", nil), true},
+		{
+			name: "annotation unchanged, other field changed → fire",
+			old:  crRes("vm-a", nil),
+			new: crRes("vm-a", func(r *v1alpha1.Reservation) {
+				r.Spec.Resources = map[hv1.ResourceName]resource.Quantity{hv1.ResourceMemory: testGiB(8)}
+			}),
+			wantFire: true,
+		},
+		{
+			name:     "non-CR type → skip",
+			old:      crRes("", func(r *v1alpha1.Reservation) { r.Spec.Type = v1alpha1.ReservationTypeFailover }),
+			new:      crRes("vm-a", func(r *v1alpha1.Reservation) { r.Spec.Type = v1alpha1.ReservationTypeFailover }),
+			wantFire: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := commitmentReservationPredicate.UpdateFunc(event.UpdateEvent{
+				ObjectOld: tt.old,
+				ObjectNew: tt.new,
+			})
+			if got != tt.wantFire {
+				t.Errorf("commitmentReservationPredicate.UpdateFunc = %v, want %v", got, tt.wantFire)
+			}
+		})
+	}
+
+	// CreateFunc/DeleteFunc fire for a CR reservation.
+	crReservation := crRes("", nil)
+	if !commitmentReservationPredicate.CreateFunc(event.CreateEvent{Object: crReservation}) {
+		t.Errorf("CreateFunc = false, want true for CR reservation")
+	}
+	if !commitmentReservationPredicate.DeleteFunc(event.DeleteEvent{Object: crReservation}) {
+		t.Errorf("DeleteFunc = false, want true for CR reservation")
 	}
 }
 

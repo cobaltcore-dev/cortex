@@ -302,8 +302,10 @@ func TestCRIntegration(t *testing.T) {
 				if res.Spec.CommittedResourceReservation == nil {
 					t.Fatal("CommittedResourceReservation is nil")
 				}
-				if res.Annotations[v1alpha1.AnnotationCandidateAllocation] != "vm-payg-1" {
-					t.Errorf("expected annotation %s=vm-payg-1, got %q", v1alpha1.AnnotationCandidateAllocation, res.Annotations[v1alpha1.AnnotationCandidateAllocation])
+				if res.Annotations[v1alpha1.AnnotationCandidateAllocation] != "" {
+					// The host-local pass pre-allocated the PAYG VM via the candidate annotation;
+					// the reservation controller clears it after processing (one-shot proposal).
+					t.Errorf("expected candidate annotation cleared after processing, got %q", res.Annotations[v1alpha1.AnnotationCandidateAllocation])
 				}
 			},
 		},
@@ -408,7 +410,7 @@ type intgEnv struct {
 	k8sClient     client.Client
 	crController  *commitments.CommittedResourceController
 	resController *commitments.CommitmentReservationController
-	hvController  *commitments.HostOversubscriptionController
+	hvController  *commitments.HostReservationController
 }
 
 // Field paths must match the indexes used by the commitments controllers.
@@ -520,7 +522,7 @@ func newIntgEnv(t *testing.T, initialObjects []client.Object, schedulerFn intgSc
 	if err := resCtrl.Init(context.Background(), resCtrl.Conf); err != nil {
 		t.Fatalf("resCtrl.Init: %v", err)
 	}
-	hvCtrl := &commitments.HostOversubscriptionController{
+	hvCtrl := &commitments.HostReservationController{
 		Client:  k8sClient,
 		Monitor: &monitor,
 		Conf:    resCtrl.Conf,

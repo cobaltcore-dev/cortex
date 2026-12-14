@@ -8,7 +8,7 @@ import (
 )
 
 // ReservationControllerMonitor reports per-host overload conditions
-// detected by the HostOversubscriptionController.
+// detected by the HostReservationController.
 type ReservationControllerMonitor struct {
 	oversubscribed *prometheus.GaugeVec
 	slotsEvicted   *prometheus.CounterVec

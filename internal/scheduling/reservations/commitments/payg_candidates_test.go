@@ -86,7 +86,7 @@ func inactiveInstance(id string) hv1.Instance {
 	return hv1.Instance{ID: id, Name: id, Active: false}
 }
 
-func vmOnHV(uuid, hvName, flavorName string, memMB uint64) reservations.VM { //nolint:unparam
+func vmOnHV(uuid, hvName, flavorName string, memMB uint64) reservations.VM {
 	return reservations.VM{
 		UUID:              uuid,
 		FlavorName:        flavorName,

@@ -20,10 +20,7 @@ import (
 )
 
 // slotImprovementPass holds shared state for one allocation improvement run.
-// candidatesByHV is keyed HV-name → VMID → candidate. Phases update AllocatedResources
-// on candidates in-place as VMs are committed.
-// Slot buckets are pre-categorized and pre-sorted by improveSlotAllocations so each
-// phase can iterate its own list without filtering or sorting.
+// candidatesByHV is keyed HV-name → VMID → candidate, debited in place as phases commit VMs.
 type slotImprovementPass struct {
 	cr             *v1alpha1.CommittedResource
 	k8sClient      client.Client
@@ -36,18 +33,12 @@ type slotImprovementPass struct {
 	emptySlots   []v1alpha1.Reservation // sorted by spec memory desc
 
 	updatedSlotsAllocationResources map[string]resource.Quantity // slot ID → added allocated primary (memory) resources
+	annotator                       slotAnnotator
 	logger                          logr.Logger
 }
 
-// improveSlotAllocations runs a three-phase allocation improvement pass over the full
-// slot set for one CR. Called as part of regular reconciliation of committed resources.
-//
-// Phase 1 — annotate partially-used slots with best-fitting co-located project VMs -> fill gaps of partially used slots
-// Phase 2 — annotate fully-unallocated slots with host-local PAYG candidates -> try to fill idle slots with local VMs
-// Phase 3 — global PAYG remapping: delete stranded slots, merge them if necessary, recreate on hosts with PAYG VM.
-//
-// Phases 1 and 2 only write annotations (AnnotationCandidateAllocation); they never
-// move or delete slots. Phase 3 is disruptive and removes/creates slots as needed.
+// improveSlotAllocations runs the three-phase allocation improvement pass over one CR's slots.
+// Phases 1–2 only annotate (AnnotationCandidateAllocation); phase 3 is disruptive (delete/recreate).
 func improveSlotAllocations(
 	ctx context.Context,
 	cr *v1alpha1.CommittedResource,
@@ -55,7 +46,7 @@ func improveSlotAllocations(
 	scheme *runtime.Scheme,
 	vmSource reservations.VMSource,
 	logger logr.Logger,
-) (uint64, error) {
+) error {
 
 	logger = logger.WithName("improve-cr-allocations").WithValues("cr", cr.Name)
 
@@ -65,20 +56,20 @@ func improveSlotAllocations(
 		client.MatchingLabels{v1alpha1.LabelReservationType: v1alpha1.ReservationTypeLabelCommittedResource},
 		client.MatchingFields{idxReservationByCommitmentUUID: cr.Spec.CommitmentUUID},
 	); err != nil {
-		return 0, fmt.Errorf("improveSlotAllocations: list slots: %w", err)
+		return fmt.Errorf("improveSlotAllocations: list slots: %w", err)
 	}
 	if len(slotList.Items) == 0 {
-		return 0, nil
+		return nil
 	}
 
 	// Fetch flavor group so slot sizes and VM memory can be compared.
 	flavorGroups, err := knowledge.GetAllFlavorGroups(ctx, k8sClient, nil)
 	if err != nil {
-		return 0, fmt.Errorf("improveSlotAllocations: flavor knowledge not ready: %w", err)
+		return fmt.Errorf("improveSlotAllocations: flavor knowledge not ready: %w", err)
 	}
 	flavorGroup, ok := flavorGroups[cr.Spec.FlavorGroupName]
 	if !ok {
-		return 0, fmt.Errorf("improveSlotAllocations: flavor group %q not found", cr.Spec.FlavorGroupName)
+		return fmt.Errorf("improveSlotAllocations: flavor group %q not found", cr.Spec.FlavorGroupName)
 	}
 
 	// Scan AZ for PAYG candidates once; result reused across phases 2 and 3.
@@ -87,11 +78,10 @@ func improveSlotAllocations(
 		cr.Spec.AvailabilityZone, cr.Spec.ProjectID, flavorGroup,
 	)
 	if scanErr != nil {
-		return 0, fmt.Errorf("improveSlotAllocations: candidate scan: %w", scanErr)
+		return fmt.Errorf("improveSlotAllocations: candidate scan: %w", scanErr)
 	}
 
-	// Re-index HV→slice into HV→VMID→candidate for O(1) lookup and in-place
-	// AllocatedResources mutation as phases commit VMs.
+	// Re-index HV→slice into HV→VMID→candidate for O(1) lookup and in-place debit.
 	var candidateIndex map[string]map[string]PAYGCandidate
 	if candidatesByHV != nil {
 		candidateIndex = make(map[string]map[string]PAYGCandidate, len(candidatesByHV))
@@ -143,6 +133,7 @@ func improveSlotAllocations(
 		partialSlots:                    partialSlots,
 		emptySlots:                      emptySlots,
 		updatedSlotsAllocationResources: make(map[string]resource.Quantity),
+		annotator:                       slotAnnotator{k8sClient: k8sClient, logger: logger},
 		logger:                          logger,
 	}
 
@@ -155,17 +146,13 @@ func improveSlotAllocations(
 	}
 
 	if totalSlots == 0 {
-		return alreadyAllocatedMB, nil // all slots fully allocated; nothing to improve
+		return nil // all slots fully allocated; nothing to improve
 	}
 
-	if err := p.runPhase1FillPartially(ctx); err != nil {
-		return 0, err
-	}
-	if err := p.runPhase2FillSameHost(ctx); err != nil {
-		return 0, err
-	}
+	p.runPhase1FillPartially(ctx)
+	p.runPhase2FillSameHost(ctx)
 	if err := p.runPhase3GlobalRemapping(ctx); err != nil {
-		return 0, err
+		return err
 	}
 
 	var addedAllocatedMB uint64
@@ -190,120 +177,59 @@ func improveSlotAllocations(
 		"addedAllocatedMB", addedAllocatedMB,
 		"coverageBefore", coveragePct(alreadyAllocatedMB, totalCapacityMB),
 		"coverageAfter", coveragePct(alreadyAllocatedMB+addedAllocatedMB, totalCapacityMB))
-	return alreadyAllocatedMB + addedAllocatedMB, nil
+	return nil
 }
 
-// runPhase1FillPartially annotates partially-used slots with the best-fitting co-located project VM.
-// A slot is partial when confirmed allocation covers less memory than its spec.
-// Slots arrive pre-sorted by gap desc; candidates are sorted asc by remaining.
-// Selection: smallest candidate >= gap; fall back to largest if none fits.
-func (p *slotImprovementPass) runPhase1FillPartially(ctx context.Context) error {
+// runPhase1FillPartially fills partially-used slots: smallest candidate >= gap, fall back to largest.
+func (p *slotImprovementPass) runPhase1FillPartially(ctx context.Context) {
 	if p.candidatesByHV == nil {
-		return nil
+		return
 	}
-	for _, slot := range p.partialSlots {
-		gapMB := slotGapMB(slot)
+	for i := range p.partialSlots {
+		slot := &p.partialSlots[i]
+		gapMB := slotGapMB(*slot)
 
 		hvCandidates, ok := p.candidatesByHV[slot.Status.Host]
 		if !ok || len(hvCandidates) == 0 {
 			continue
 		}
 
-		chosen, committedMB := selectLocalCandidate(hvCandidates, gapMB, true)
-		if chosen == nil {
-			continue
+		committedMB, patched := p.annotator.annotateSlot(ctx, slot, hvCandidates, gapMB, true)
+		if patched {
+			p.updatedSlotsAllocationResources[slot.Name] = mbToQuantity(committedMB)
 		}
-
-		// Skip if annotation already holds this candidate — the patch would be a no-op
-		if slot.Annotations[v1alpha1.AnnotationCandidateAllocation] == chosen.VMID {
-			p.logger.V(1).Info("phase 1: annotation already holds candidate, skipping",
-				"slot", slot.Name, "vm", chosen.VMID)
-			continue
-		}
-
-		// Patch annotation so reconcileAllocations can confirm the VM.
-		old := slot.DeepCopy()
-		if slot.Annotations == nil {
-			slot.Annotations = make(map[string]string)
-		}
-		slot.Annotations[v1alpha1.AnnotationCandidateAllocation] = chosen.VMID
-		if err := p.k8sClient.Patch(ctx, &slot, client.MergeFrom(old)); client.IgnoreNotFound(err) != nil {
-			p.logger.Error(err, "phase 1: failed to patch slot annotation",
-				"slot", slot.Name, "vm", chosen.VMID)
-			continue
-		}
-
-		// Patch succeeded: mark VM as partially committed so later iterations see reduced remaining.
-		p.recordCandidateCommitment(chosen.HVName, chosen.VMID, committedMB, 0)
-		p.updatedSlotsAllocationResources[slot.Name] = mbToQuantity(committedMB)
-
-		p.logger.V(1).Info("phase 1: annotated partial slot",
-			"slot", slot.Name, "host", slot.Status.Host,
-			"vm", chosen.VMID, "gapMB", gapMB, "committedMB", committedMB)
 	}
-	return nil
 }
 
-// runPhase2FillSameHost annotates fully-unallocated slots with the best-fitting host-local PAYG candidate.
-// A slot is empty when it has no confirmed allocation. Slots arrive pre-sorted by spec memory desc.
-// Selection: largest candidate whose remaining fits within the slot spec; fall back to smallest if none fit.
-func (p *slotImprovementPass) runPhase2FillSameHost(ctx context.Context) error {
+// runPhase2FillSameHost fills empty slots: largest candidate fitting the slot spec, fall back to smallest.
+func (p *slotImprovementPass) runPhase2FillSameHost(ctx context.Context) {
 	if p.candidatesByHV == nil {
-		return nil // scan failed or no HVs in AZ; nothing to map
+		return // scan failed or no HVs in AZ; nothing to map
 	}
-	for _, slot := range p.emptySlots {
+	for i := range p.emptySlots {
+		slot := &p.emptySlots[i]
+
 		hvCandidates, ok := p.candidatesByHV[slot.Status.Host]
 		if !ok || len(hvCandidates) == 0 {
 			continue
 		}
 
-		specMB := slotSpecMB(slot)
-
-		chosen, committedMB := selectLocalCandidate(hvCandidates, specMB, false)
-		if chosen == nil {
-			continue
+		committedMB, patched := p.annotator.annotateSlot(ctx, slot, hvCandidates, slotSpecMB(*slot), false)
+		if patched {
+			p.updatedSlotsAllocationResources[slot.Name] = mbToQuantity(committedMB)
 		}
-
-		// Skip if annotation already holds this candidate — the patch would be a no-op
-		if slot.Annotations[v1alpha1.AnnotationCandidateAllocation] == chosen.VMID {
-			p.logger.V(1).Info("phase 2: annotation already holds candidate, skipping",
-				"slot", slot.Name, "vm", chosen.VMID)
-			continue
-		}
-
-		// Patch annotation so reconcileAllocations can confirm the VM.
-		old := slot.DeepCopy()
-		if slot.Annotations == nil {
-			slot.Annotations = make(map[string]string)
-		}
-		slot.Annotations[v1alpha1.AnnotationCandidateAllocation] = chosen.VMID
-		if err := p.k8sClient.Patch(ctx, &slot, client.MergeFrom(old)); client.IgnoreNotFound(err) != nil {
-			p.logger.Error(err, "phase 2: failed to patch slot annotation",
-				"slot", slot.Name, "vm", chosen.VMID)
-			continue
-		}
-
-		// Patch succeeded: mark VM as committed so later iterations see reduced remaining.
-		p.recordCandidateCommitment(chosen.HVName, chosen.VMID, committedMB, 0)
-		p.updatedSlotsAllocationResources[slot.Name] = mbToQuantity(committedMB)
-
-		p.logger.V(1).Info("phase 2: annotated empty slot",
-			"slot", slot.Name, "host", slot.Status.Host,
-			"vm", chosen.VMID, "specMB", specMB, "committedMB", committedMB)
 	}
-	return nil
 }
 
-// runPhase3GlobalRemapping deletes stranded slots (empty, not annotated by phase 2) and
-// recreates them on a PAYG-VM host, annotating each with AnnotationCandidateAllocation.
-// Destructive but safe: applyReservationState restores missing capacity on the next reconcile.
-// Stranded slots consumed smallest-first; selection: smallest candidate >= slotMB, fall back to largest.
+// runPhase3GlobalRemapping deletes stranded slots (empty, phase 2 couldn't annotate) and recreates
+// them on a PAYG-VM host. Destructive but safe: applyReservationState restores capacity next reconcile.
+// Stranded slots smallest-first; selection: smallest candidate >= slotMB, fall back to largest.
 func (p *slotImprovementPass) runPhase3GlobalRemapping(ctx context.Context) error {
 	if p.candidatesByHV == nil {
 		return nil // scan failed or no HVs in AZ; nothing to remap
 	}
 
-	// Collect stranded slots: empty slots phase 2 could not annotate (no local candidate).
+	// Stranded: empty slots phase 2 couldn't annotate.
 	var strandedSlots []v1alpha1.Reservation
 	for _, slot := range p.emptySlots {
 		if _, annotated := p.updatedSlotsAllocationResources[slot.Name]; annotated {
@@ -314,7 +240,7 @@ func (p *slotImprovementPass) runPhase3GlobalRemapping(ctx context.Context) erro
 	if len(strandedSlots) == 0 {
 		return nil
 	}
-	// Smallest stranded slots first (ascending) to prefer filling smallest gaps.
+	// Smallest stranded slots first.
 	sort.Slice(strandedSlots, func(i, j int) bool {
 		return slotSpecMB(strandedSlots[i]) < slotSpecMB(strandedSlots[j])
 	})
@@ -382,7 +308,7 @@ func (p *slotImprovementPass) runPhase3GlobalRemapping(ctx context.Context) erro
 		p.updatedSlotsAllocationResources[newSlot.Name] = mbToQuantity(committedMB)
 		cpuQty := newSlot.Spec.Resources[hv1.ResourceCPU]
 		committedCPU := cpuQty.Value()
-		p.recordCandidateCommitment(chosen.HVName, chosen.VMID, committedMB, committedCPU)
+		debitCandidate(p.candidatesByHV[chosen.HVName], chosen.VMID, committedMB, committedCPU)
 
 		// Remove chosen from flat list; remaining can only shrink so the list stays sorted.
 		allCandidates = append(allCandidates[:chosenIdx], allCandidates[chosenIdx+1:]...)
@@ -393,24 +319,6 @@ func (p *slotImprovementPass) runPhase3GlobalRemapping(ctx context.Context) erro
 			"slotMB", slotMB, "committedMB", committedMB)
 	}
 	return nil
-}
-
-// recordCandidateCommitment marks committedMB of VM memory and committedCPU of CPU as allocated
-// in the candidate index, so subsequent iterations within the same pass see reduced remaining capacity.
-func (p *slotImprovementPass) recordCandidateCommitment(hvName, vmID string, committedMB uint64, committedCPU int64) {
-	c := p.candidatesByHV[hvName][vmID]
-	if c.AllocatedResources == nil {
-		c.AllocatedResources = make(map[hv1.ResourceName]resource.Quantity)
-	}
-	q := c.AllocatedResources[hv1.ResourceMemory]
-	q.Add(mbToQuantity(committedMB))
-	c.AllocatedResources[hv1.ResourceMemory] = q
-	if committedCPU > 0 {
-		cpuQ := c.AllocatedResources[hv1.ResourceCPU]
-		cpuQ.Add(*resource.NewQuantity(committedCPU, resource.DecimalSI))
-		c.AllocatedResources[hv1.ResourceCPU] = cpuQ
-	}
-	p.candidatesByHV[hvName][vmID] = c
 }
 
 // selectLocalCandidate picks the best candidate from hvCandidates for the given targetMB.

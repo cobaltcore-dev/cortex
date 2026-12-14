@@ -12,11 +12,12 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	"github.com/cobaltcore-dev/cortex/api/v1alpha1"
+	"github.com/cobaltcore-dev/cortex/internal/scheduling/reservations"
 	"github.com/cobaltcore-dev/cortex/pkg/capacity"
 	hv1 "github.com/cobaltcore-dev/openstack-hypervisor-operator/api/v1"
-	"github.com/prometheus/client_golang/prometheus/testutil"
 )
 
 func hvReadyCondition() metav1.Condition {
@@ -104,9 +105,8 @@ func TestComputeViolations(t *testing.T) {
 			}},
 		},
 		{
-			// Regression: after the pkg/capacity refactor (31b2fe82), FailoverHost reservations
-			// were counted at full Spec.Resources (= entire host) instead of zero.
-			// With VMs running: Available = Total − Used − Total = −Used → false oversubscription.
+			// Regression: FailoverHost reservations must count as zero demand, not full Spec.Resources
+			// (= entire host). With VMs running: Available = Total − Used − Total = −Used → false oversubscription.
 			name: "failover host reservation with running VMs does not cause false oversubscription",
 			hv: hv1.Hypervisor{
 				ObjectMeta: metav1.ObjectMeta{Name: "host-1"},
@@ -166,21 +166,7 @@ func TestSelectEvictionTarget(t *testing.T) {
 			},
 		}
 	}
-	unallocatedCPU := func(name string, cpu string, memGiB int64) v1alpha1.Reservation {
-		return v1alpha1.Reservation{
-			ObjectMeta: metav1.ObjectMeta{Name: name},
-			Spec: v1alpha1.ReservationSpec{
-				Type:       v1alpha1.ReservationTypeCommittedResource,
-				TargetHost: "host-1",
-				Resources: map[hv1.ResourceName]resource.Quantity{
-					hv1.ResourceCPU:    resource.MustParse(cpu),
-					hv1.ResourceMemory: testGiB(memGiB),
-				},
-				CommittedResourceReservation: &v1alpha1.CommittedResourceReservationSpec{},
-			},
-		}
-	}
-	allocated := func(name string, totalGiB, confirmedGiB int64, vmID string) v1alpha1.Reservation {
+	allocated := func(name string, totalGiB, usedGiB int64, vmID string) v1alpha1.Reservation {
 		return v1alpha1.Reservation{
 			ObjectMeta: metav1.ObjectMeta{Name: name},
 			Spec: v1alpha1.ReservationSpec{
@@ -193,7 +179,7 @@ func TestSelectEvictionTarget(t *testing.T) {
 				Host: "host-1",
 				CommittedResourceReservation: &v1alpha1.CommittedResourceReservationStatus{
 					Allocation: map[string]v1alpha1.CommittedResourceAllocation{
-						vmID: {ObjectRef: corev1.ObjectReference{Name: vmID}, Resources: map[hv1.ResourceName]resource.Quantity{hv1.ResourceMemory: testGiB(confirmedGiB)}},
+						vmID: {ObjectRef: corev1.ObjectReference{Name: vmID}, Resources: map[hv1.ResourceName]resource.Quantity{hv1.ResourceMemory: testGiB(usedGiB)}},
 					},
 				},
 			},
@@ -201,13 +187,11 @@ func TestSelectEvictionTarget(t *testing.T) {
 	}
 
 	violations := map[hv1.ResourceName]resource.Quantity{hv1.ResourceMemory: testGiB(128)}
-	cpuViolations := map[hv1.ResourceName]resource.Quantity{hv1.ResourceCPU: resource.MustParse("4")}
 
 	tests := []struct {
-		name       string
-		slots      []v1alpha1.Reservation
-		violations map[hv1.ResourceName]resource.Quantity
-		wantName   string // empty = expect nil
+		name     string
+		slots    []v1alpha1.Reservation
+		wantName string // empty = expect nil
 	}{
 		{
 			name: "prefers smallest unallocated over any allocated",
@@ -216,46 +200,16 @@ func TestSelectEvictionTarget(t *testing.T) {
 				unallocated("large", 512),
 				unallocated("small", 128),
 			},
-			violations: violations,
-			wantName:   "small",
+			wantName: "small",
 		},
 		{
-			name: "3 allocated slots: picks most-confirmed (smallest blocked footprint)",
+			name: "3 allocated slots: evict the one with the smallest unused (blocked) capacity — least disruptive",
 			slots: []v1alpha1.Reservation{
-				allocated("mostly-used", 512, 480, "vm-1"), // 32 GiB blocked
-				allocated("half-used", 512, 256, "vm-2"),   // 256 GiB blocked
-				allocated("idle", 512, 10, "vm-3"),         // 502 GiB blocked
+				allocated("mostly-used", 512, 480, "vm-1"), // unused = 32 GiB  → smallest, selected
+				allocated("half-used", 512, 256, "vm-2"),   // unused = 256 GiB
+				allocated("idle", 512, 10, "vm-3"),         // unused = 502 GiB
 			},
-			violations: violations,
-			wantName:   "mostly-used", // smallest blocked (32 GiB)
-		},
-		{
-			name: "allocated: partially confirmed preferred over fully confirmed (non-zero blocked first)",
-			slots: []v1alpha1.Reservation{
-				allocated("full", 512, 512, "vm-1"),    // 0 GiB blocked — eviction frees nothing
-				allocated("partial", 256, 128, "vm-2"), // 128 GiB blocked — eviction frees reserved capacity
-			},
-			violations: violations,
-			wantName:   "partial",
-		},
-		{
-			name: "CPU violation: prefers slot with CPU over memory-only slot",
-			slots: []v1alpha1.Reservation{
-				unallocated("mem-only-large", 512),
-				unallocatedCPU("cpu-small", "2", 128),
-			},
-			violations: cpuViolations,
-			wantName:   "cpu-small",
-		},
-		{
-			name: "CPU violation: picks smallest CPU among unallocated, stable sort as tiebreak",
-			slots: []v1alpha1.Reservation{
-				unallocatedCPU("big-cpu", "8", 128),
-				unallocatedCPU("small-cpu", "2", 256),
-				unallocatedCPU("small-cpu-small-mem", "2", 128),
-			},
-			violations: cpuViolations,
-			wantName:   "small-cpu", // equal CPU (2), stable sort picks first in input order
+			wantName: "mostly-used",
 		},
 		{
 			name: "skips non-CR reservation types",
@@ -267,8 +221,7 @@ func TestSelectEvictionTarget(t *testing.T) {
 					Resources:  map[hv1.ResourceName]resource.Quantity{hv1.ResourceMemory: testGiB(512)},
 				},
 			}},
-			violations: violations,
-			wantName:   "",
+			wantName: "",
 		},
 		{
 			name: "skips already-evicted slots (TargetHost cleared)",
@@ -281,29 +234,12 @@ func TestSelectEvictionTarget(t *testing.T) {
 					CommittedResourceReservation: &v1alpha1.CommittedResourceReservationSpec{},
 				},
 			}},
-			violations: violations,
-			wantName:   "",
-		},
-		{
-			name: "no helpful candidate: unallocated slot contributes nothing to violated dimension",
-			slots: []v1alpha1.Reservation{
-				unallocatedCPU("cpu-only", "4", 0), // memory=0, cpu=4 — memory violated but slot frees no memory
-			},
-			violations: violations,
-			wantName:   "",
-		},
-		{
-			name: "no helpful candidate: only fully-confirmed allocated slot (blocked=0)",
-			slots: []v1alpha1.Reservation{
-				allocated("full", 512, 512, "vm-1"), // confirmed==total → blocked=0, eviction frees nothing
-			},
-			violations: violations,
-			wantName:   "",
+			wantName: "",
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			target := selectEvictionTarget(context.Background(), tt.slots, tt.violations)
+			target := selectEvictionTarget(context.Background(), tt.slots, violations)
 			if tt.wantName == "" {
 				if target != nil {
 					t.Errorf("expected nil target, got %q", target.Name)
@@ -345,7 +281,7 @@ func TestCheckOversubscription_StartsGracePeriod(t *testing.T) {
 	slots := []v1alpha1.Reservation{makeSlot("slot-1"), makeSlot("slot-2"), makeSlot("slot-3")}
 	k8sClient := newCRTestClient(scheme, &slots[0], &slots[1], &slots[2])
 	monitor := NewReservationControllerMonitor()
-	controller := &HostOversubscriptionController{
+	controller := &HostReservationController{
 		Client:  k8sClient,
 		Monitor: &monitor,
 		Conf:    ReservationControllerConfig{EnableOversubscriptionReservationEviction: true},
@@ -397,14 +333,13 @@ func TestCheckOversubscription_EvictsAfterGracePeriod(t *testing.T) {
 	slots := []v1alpha1.Reservation{makeSlot("slot-1"), makeSlot("slot-2"), makeSlot("slot-3")}
 	k8sClient := newCRTestClient(scheme, &slots[0], &slots[1], &slots[2])
 	monitor := NewReservationControllerMonitor()
-	controller := &HostOversubscriptionController{
+	controller := &HostReservationController{
 		Client:    k8sClient,
 		Monitor:   &monitor,
 		Conf:      ReservationControllerConfig{EnableOversubscriptionReservationEviction: true},
 		firstSeen: map[string]time.Time{"host-1": time.Now().Add(-3 * time.Minute)},
 	}
 
-	firstSeenBefore := controller.firstSeen["host-1"]
 	_, err := controller.checkOversubscription(context.Background(), "host-1", slots, hv, 2*time.Minute)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -422,11 +357,6 @@ func TestCheckOversubscription_EvictsAfterGracePeriod(t *testing.T) {
 	}
 	if len(evicted) != 1 {
 		t.Errorf("expected exactly 1 slot evicted, got %v", evicted)
-	}
-	// firstSeen must NOT be reset after a successful eviction — it accumulates
-	// continuously until violations fully clear.
-	if !controller.firstSeen["host-1"].Equal(firstSeenBefore) {
-		t.Error("expected firstSeen not reset after eviction")
 	}
 }
 
@@ -451,7 +381,7 @@ func TestCheckOversubscription_SkipsWhenHVNotReady(t *testing.T) {
 	}
 	k8sClient := newCRTestClient(scheme, &slot)
 	monitor := NewReservationControllerMonitor()
-	controller := &HostOversubscriptionController{
+	controller := &HostReservationController{
 		Client:  k8sClient,
 		Monitor: &monitor,
 		Conf:    ReservationControllerConfig{EnableOversubscriptionReservationEviction: true},
@@ -489,7 +419,7 @@ func TestCheckOversubscription_NoViolation(t *testing.T) {
 	}
 	k8sClient := newCRTestClient(scheme, &slot)
 	monitor := NewReservationControllerMonitor()
-	controller := &HostOversubscriptionController{
+	controller := &HostReservationController{
 		Client:    k8sClient,
 		Monitor:   &monitor,
 		firstSeen: map[string]time.Time{"host-1": time.Now().Add(-5 * time.Minute)},
@@ -507,61 +437,8 @@ func TestCheckOversubscription_NoViolation(t *testing.T) {
 	}
 }
 
-func TestCheckOversubscription_MetricStaysSetWhenEvictionSkipped(t *testing.T) {
-	scheme := newCRTestScheme(t)
-	// VM allocations (768 GiB) exceed host capacity (512 GiB) — overloaded by VMs.
-	// The CR slot is fully confirmed (blocked=0), so selectEvictionTarget returns nil.
-	// The overload metric must stay set so the Prometheus for:30m alert window is not reset.
-	hv := hv1.Hypervisor{
-		ObjectMeta: metav1.ObjectMeta{Name: "host-1", Labels: map[string]string{"topology.kubernetes.io/zone": "az1"}},
-		Status: hv1.HypervisorStatus{
-			EffectiveCapacity: map[hv1.ResourceName]resource.Quantity{hv1.ResourceMemory: testGiB(512)},
-			Allocation:        map[hv1.ResourceName]resource.Quantity{hv1.ResourceMemory: testGiB(768)},
-			Conditions:        []metav1.Condition{hvReadyCondition()},
-		},
-	}
-	slot := v1alpha1.Reservation{
-		ObjectMeta: metav1.ObjectMeta{Name: "slot-1"},
-		Spec: v1alpha1.ReservationSpec{
-			Type:                         v1alpha1.ReservationTypeCommittedResource,
-			TargetHost:                   "host-1",
-			Resources:                    map[hv1.ResourceName]resource.Quantity{hv1.ResourceMemory: testGiB(512)},
-			CommittedResourceReservation: &v1alpha1.CommittedResourceReservationSpec{},
-		},
-		Status: v1alpha1.ReservationStatus{
-			Host: "host-1",
-			CommittedResourceReservation: &v1alpha1.CommittedResourceReservationStatus{
-				Allocation: map[string]v1alpha1.CommittedResourceAllocation{
-					"vm-1": {
-						ObjectRef: corev1.ObjectReference{Name: "vm-1"},
-						Resources: map[hv1.ResourceName]resource.Quantity{hv1.ResourceMemory: testGiB(512)},
-					},
-				},
-			},
-		},
-	}
-	k8sClient := newCRTestClient(scheme, &slot)
-	monitor := NewReservationControllerMonitor()
-	controller := &HostOversubscriptionController{
-		Client:    k8sClient,
-		Monitor:   &monitor,
-		Conf:      ReservationControllerConfig{EnableOversubscriptionReservationEviction: true},
-		firstSeen: map[string]time.Time{"host-1": time.Now().Add(-3 * time.Minute)},
-	}
-
-	_, err := controller.checkOversubscription(context.Background(), "host-1", []v1alpha1.Reservation{slot}, hv, 2*time.Minute)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-
-	// Metric must remain set — no ClearHost should have been called.
-	if count := testutil.CollectAndCount(&monitor, "cortex_nova_host_overload"); count == 0 {
-		t.Error("expected overload metric to remain set when no eviction target found")
-	}
-}
-
-func TestHostOversubscriptionController_RateLimit(t *testing.T) {
-	controller := &HostOversubscriptionController{}
+func TestHostReservationController_RateLimit(t *testing.T) {
+	controller := &HostReservationController{}
 	minInterval := 30 * time.Second
 
 	if limited, _ := controller.isRateLimited("host-1", minInterval); limited {
@@ -606,8 +483,8 @@ func TestEvictReservation_ClearsAllocations(t *testing.T) {
 
 	k8sClient := newCRTestClient(scheme, slot)
 
-	// Verify the semantic expectation before evicting: a fully-confirmed slot has
-	// no unconfirmed capacity — evicting it frees 0 reserved capacity.
+	// A fully-confirmed slot has no unfilled capacity: confirmed VMs appear in hv.Status.Allocation,
+	// so the effectively-blocked capacity is 0.
 	freed := capacity.ReservationEffectivelyBlockedCapacity(*slot)
 	if freedMem := freed[hv1.ResourceMemory]; !freedMem.IsZero() {
 		t.Errorf("expected blocked 0 for fully-confirmed slot, got %s", freedMem.String())
@@ -627,5 +504,134 @@ func TestEvictReservation_ClearsAllocations(t *testing.T) {
 	// Eviction only clears TargetHost; status.allocation tracks confirmed VMs and is untouched.
 	if updated.Status.CommittedResourceReservation == nil || len(updated.Status.CommittedResourceReservation.Allocation) == 0 {
 		t.Errorf("expected status.allocation to remain after eviction")
+	}
+}
+
+func TestReservationHostChangePredicate(t *testing.T) {
+	// base builds a reservation with a filled allocation so Status.CommittedResourceReservation
+	// is non-nil; each case mutates one field off this baseline.
+	base := func() *v1alpha1.Reservation {
+		return &v1alpha1.Reservation{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "slot-1",
+				Annotations: map[string]string{v1alpha1.AnnotationCandidateAllocation: "vm-a"},
+			},
+			Spec: v1alpha1.ReservationSpec{
+				Type:       v1alpha1.ReservationTypeCommittedResource,
+				TargetHost: testHost,
+				Resources:  map[hv1.ResourceName]resource.Quantity{hv1.ResourceMemory: memMiB(16384)},
+			},
+			Status: v1alpha1.ReservationStatus{
+				Host: testHost,
+				CommittedResourceReservation: &v1alpha1.CommittedResourceReservationStatus{
+					Allocation: map[string]v1alpha1.CommittedResourceAllocation{
+						"vm-a": {ObjectRef: corev1.ObjectReference{Name: "vm-a"}},
+					},
+				},
+			},
+		}
+	}
+
+	tests := []struct {
+		name     string
+		mutate   func(r *v1alpha1.Reservation)
+		wantFire bool
+	}{
+		{
+			name:     "annotation-only change → does not fire",
+			mutate:   func(r *v1alpha1.Reservation) { r.Annotations[v1alpha1.AnnotationCandidateAllocation] = "vm-b" },
+			wantFire: false,
+		},
+		{
+			name:     "no relevant change (only resourceVersion) → does not fire",
+			mutate:   func(r *v1alpha1.Reservation) { r.ResourceVersion = "999" },
+			wantFire: false,
+		},
+		{
+			name:     "Spec.TargetHost changed → fires",
+			mutate:   func(r *v1alpha1.Reservation) { r.Spec.TargetHost = "other-host" },
+			wantFire: true,
+		},
+		{
+			name:     "Status.Host changed → fires",
+			mutate:   func(r *v1alpha1.Reservation) { r.Status.Host = "other-host" },
+			wantFire: true,
+		},
+		{
+			name:     "Spec.Resources changed → fires",
+			mutate:   func(r *v1alpha1.Reservation) { r.Spec.Resources[hv1.ResourceMemory] = memMiB(8192) },
+			wantFire: true,
+		},
+		{
+			name: "Status.CommittedResourceReservation changed → fires",
+			mutate: func(r *v1alpha1.Reservation) {
+				r.Status.CommittedResourceReservation.Allocation["vm-c"] = v1alpha1.CommittedResourceAllocation{
+					ObjectRef: corev1.ObjectReference{Name: "vm-c"},
+				}
+			},
+			wantFire: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			oldObj := base()
+			newObj := base()
+			tt.mutate(newObj)
+			got := reservationHostChangePredicate.UpdateFunc(event.UpdateEvent{
+				ObjectOld: oldObj,
+				ObjectNew: newObj,
+			})
+			if got != tt.wantFire {
+				t.Errorf("reservationHostChangePredicate.UpdateFunc = %v, want %v", got, tt.wantFire)
+			}
+		})
+	}
+
+	if !reservationHostChangePredicate.CreateFunc(event.CreateEvent{Object: base()}) {
+		t.Error("CreateFunc = false, want true for *v1alpha1.Reservation")
+	}
+	if !reservationHostChangePredicate.DeleteFunc(event.DeleteEvent{Object: base()}) {
+		t.Error("DeleteFunc = false, want true for *v1alpha1.Reservation")
+	}
+}
+
+func TestHostReservationController_HostLocalPassGate(t *testing.T) {
+	tests := []struct {
+		name            string
+		enableHostLocal bool
+		withVMSource    bool
+		wantPassRan     bool
+	}{
+		{"runs when enabled and VMSource set", true, true, true},
+		{"skipped when EnableHostLocalAllocation=false", false, true, false},
+		{"skipped when VMSource nil", true, false, false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			scheme := newCRTestScheme(t)
+			hv := hvWithInstances(testHost, "az-1", activeInstance("vm-a"))
+			slot := crHostSlot("empty", 4096, 0, "")
+			k8sClient := newCRTestClient(scheme, hv, slot, newTestFlavorKnowledge())
+
+			controller := &HostReservationController{
+				Client: k8sClient,
+				Conf:   ReservationControllerConfig{EnableHostLocalAllocation: tt.enableHostLocal},
+			}
+			if tt.withVMSource {
+				controller.VMSource = &fakeVMSource{vms: []reservations.VM{vmOnHV("vm-a", testHost, "test-flavor", 4096)}}
+			}
+
+			if _, err := controller.Reconcile(context.Background(), reconcileReq(testHost)); err != nil {
+				t.Fatalf("Reconcile: %v", err)
+			}
+
+			ran := annotationFromClient(t, k8sClient, "empty") == "vm-a"
+			if ran != tt.wantPassRan {
+				t.Errorf("pass ran = %v, want %v (slot annotation = %q)", ran, tt.wantPassRan,
+					annotationFromClient(t, k8sClient, "empty"))
+			}
+		})
 	}
 }

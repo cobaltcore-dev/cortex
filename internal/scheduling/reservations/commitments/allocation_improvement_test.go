@@ -233,6 +233,7 @@ func runSlotPhaseTest(
 		partialSlots:                    pSlots,
 		emptySlots:                      eSlots,
 		updatedSlotsAllocationResources: updated,
+		annotator:                       slotAnnotator{k8sClient: k8sClient, logger: logr.Discard()},
 		logger:                          logr.Discard(),
 	}
 
@@ -533,7 +534,8 @@ func TestRunPhase1FillPartially(t *testing.T) {
 				tc.candidates,
 				nil, // no pre-populated updatedSlotsAllocationResources
 				func(ctx context.Context, p *slotImprovementPass) error {
-					return p.runPhase1FillPartially(ctx)
+					p.runPhase1FillPartially(ctx)
+					return nil
 				},
 				tc.want,
 			)
@@ -732,7 +734,8 @@ func TestRunPhase2FillSameHost(t *testing.T) {
 				tc.candidates,
 				tc.updatedBefore,
 				func(ctx context.Context, p *slotImprovementPass) error {
-					return p.runPhase2FillSameHost(ctx)
+					p.runPhase2FillSameHost(ctx)
+					return nil
 				},
 				tc.want,
 			)
