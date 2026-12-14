@@ -22,7 +22,7 @@ func TestSortVMsForUsageCalculation(t *testing.T) {
 			expected: []string{},
 		},
 		{
-			name: "sort by creation time - oldest first",
+			name: "same memory, different ages - oldest first (age is tiebreak when memory equal)",
 			input: []VMUsageInfo{
 				{UUID: "vm-newest", CreatedAt: baseTime.Add(2 * time.Hour), MemoryMB: 1024},
 				{UUID: "vm-oldest", CreatedAt: baseTime, MemoryMB: 1024},
@@ -49,13 +49,24 @@ func TestSortVMsForUsageCalculation(t *testing.T) {
 			expected: []string{"vm-a", "vm-b", "vm-c"},
 		},
 		{
-			name: "mixed criteria",
+			name: "mixed criteria - large VMs first, then oldest tiebreak",
 			input: []VMUsageInfo{
 				{UUID: "vm-new-large", CreatedAt: baseTime.Add(1 * time.Hour), MemoryMB: 8192},
 				{UUID: "vm-old-small", CreatedAt: baseTime, MemoryMB: 1024},
 				{UUID: "vm-old-large", CreatedAt: baseTime, MemoryMB: 8192},
 			},
-			expected: []string{"vm-old-large", "vm-old-small", "vm-new-large"},
+			// Both large VMs (8192) come first; among them, oldest (vm-old-large) precedes newer (vm-new-large).
+			// Small VM (1024) comes last.
+			expected: []string{"vm-old-large", "vm-new-large", "vm-old-small"},
+		},
+		{
+			name: "large new VM sorts before small old VM",
+			input: []VMUsageInfo{
+				{UUID: "vm-old-small", CreatedAt: baseTime, MemoryMB: 1024},
+				{UUID: "vm-new-large", CreatedAt: baseTime.Add(2 * time.Hour), MemoryMB: 8192},
+			},
+			// Memory is primary key: new large VM comes first despite being newer.
+			expected: []string{"vm-new-large", "vm-old-small"},
 		},
 	}
 
@@ -404,6 +415,47 @@ func TestUsageCalculator_AssignVMsToCommitments(t *testing.T) {
 				"vm-az-b": "", // PAYG - no commitment in az-b
 			},
 			expectedCount: 1,
+		},
+		{
+			name: "best-fit: large VM goes to tight-fitting commitment, small VMs fill the large one",
+			// c-small (6 GiB) is an exact fit for vm-6gib; best-fit places vm-6gib there
+			// and leaves c-large (10 GiB) for the two 5 GiB VMs.
+			// First-fit (old algo) would put vm-6gib in c-large (first/largest), stranding vm-5gib-b.
+			vms: []VMUsageInfo{
+				{UUID: "vm-6gib", AZ: "az-a", FlavorGroup: "hana_1", MemoryMB: 6 * 1024},
+				{UUID: "vm-5gib-a", AZ: "az-a", FlavorGroup: "hana_1", MemoryMB: 5 * 1024},
+				{UUID: "vm-5gib-b", AZ: "az-a", FlavorGroup: "hana_1", MemoryMB: 5 * 1024},
+			},
+			commitments: map[string][]*CommitmentStateWithUsage{
+				"az-a:hana_1": {
+					{CommitmentState: CommitmentState{CommitmentUUID: "c-large"}, RemainingMemoryBytes: 10 * 1024 * 1024 * 1024},
+					{CommitmentState: CommitmentState{CommitmentUUID: "c-small"}, RemainingMemoryBytes: 6 * 1024 * 1024 * 1024},
+				},
+			},
+			expectedAssignments: map[string]string{
+				"vm-6gib":   "c-small", // exact fit
+				"vm-5gib-a": "c-large",
+				"vm-5gib-b": "c-large",
+			},
+			expectedCount: 3,
+		},
+		{
+			// A VM whose memory exceeds every commitment's remaining capacity is left unassigned (PAYG).
+			// Assignment is atomic: the full VM memory must fit in one commitment.
+			name: "VM larger than any single commitment goes PAYG",
+			vms: []VMUsageInfo{
+				{UUID: "vm-10gib", AZ: "az-a", FlavorGroup: "hana_1", MemoryMB: 10 * 1024},
+			},
+			commitments: map[string][]*CommitmentStateWithUsage{
+				"az-a:hana_1": {
+					{CommitmentState: CommitmentState{CommitmentUUID: "c-a"}, RemainingMemoryBytes: 6 * 1024 * 1024 * 1024},
+					{CommitmentState: CommitmentState{CommitmentUUID: "c-b"}, RemainingMemoryBytes: 6 * 1024 * 1024 * 1024},
+				},
+			},
+			expectedAssignments: map[string]string{
+				"vm-10gib": "", // PAYG — 10 GiB does not fit in either 6 GiB commitment
+			},
+			expectedCount: 0,
 		},
 	}
 

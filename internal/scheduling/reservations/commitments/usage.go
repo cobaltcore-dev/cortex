@@ -333,18 +333,18 @@ func getProjectVMs(
 }
 
 // sortVMsForUsageCalculation sorts VMs deterministically for usage calculation:
-// 1. Oldest first (by CreatedAt)
-// 2. Largest first (by MemoryMB)
+// 1. Largest first (by MemoryMB) — BFD: assign large VMs first to avoid stranding them
+// 2. Oldest first (by CreatedAt) — tiebreak
 // 3. Tie-break by UUID
 func sortVMsForUsageCalculation(vms []VMUsageInfo) {
 	sort.Slice(vms, func(i, j int) bool {
-		// 1. Oldest first
-		if !vms[i].CreatedAt.Equal(vms[j].CreatedAt) {
-			return vms[i].CreatedAt.Before(vms[j].CreatedAt)
-		}
-		// 2. Largest first
+		// 1. Largest first
 		if vms[i].MemoryMB != vms[j].MemoryMB {
 			return vms[i].MemoryMB > vms[j].MemoryMB
+		}
+		// 2. Oldest first
+		if !vms[i].CreatedAt.Equal(vms[j].CreatedAt) {
+			return vms[i].CreatedAt.Before(vms[j].CreatedAt)
 		}
 		// 3. Tie-break by UUID
 		return vms[i].UUID < vms[j].UUID
@@ -384,6 +384,8 @@ func sortCommitmentsForAssignment(commitments []*CommitmentStateWithUsage) {
 // assignVMsToCommitments assigns VMs to commitments based on az:flavorGroup matching.
 // Mutates each CommitmentStateWithUsage in place: AssignedInstances and RemainingMemoryBytes are updated.
 // VMs that don't fit any commitment are left unassigned (PAYG).
+// Uses best-fit selection: picks the commitment with the smallest remaining capacity that still fits
+// the VM, minimising wasted space. Ties are broken by CommitmentUUID for determinism.
 func assignVMsToCommitments(
 	vms []VMUsageInfo,
 	commitmentsByAZFlavorGroup map[string][]*CommitmentStateWithUsage,
@@ -391,11 +393,22 @@ func assignVMsToCommitments(
 
 	for _, vm := range vms {
 		key := azFlavorGroupKey(vm.AZ, vm.FlavorGroup)
+		vmMemoryBytes := int64(vm.MemoryMB) * 1024 * 1024 //nolint:gosec // VM memory from Nova, realistically bounded
+
+		var best *CommitmentStateWithUsage
 		for _, commitment := range commitmentsByAZFlavorGroup[key] {
-			vmMemoryBytes := int64(vm.MemoryMB) * 1024 * 1024                 //nolint:gosec // VM memory from Nova, realistically bounded
-			if commitment.AssignVM(vm.UUID, vmMemoryBytes, int64(vm.VCPUs)) { //nolint:gosec // VCPUs from Nova, realistically bounded
-				break
+			if commitment.RemainingMemoryBytes < vmMemoryBytes {
+				continue
 			}
+			if best == nil ||
+				commitment.RemainingMemoryBytes < best.RemainingMemoryBytes ||
+				(commitment.RemainingMemoryBytes == best.RemainingMemoryBytes &&
+					commitment.CommitmentUUID < best.CommitmentUUID) {
+				best = commitment
+			}
+		}
+		if best != nil {
+			best.AssignVM(vm.UUID, vmMemoryBytes, int64(vm.VCPUs)) //nolint:gosec // VCPUs from Nova, realistically bounded
 		}
 	}
 }

@@ -146,7 +146,7 @@ func TestReportUsageIntegration(t *testing.T) {
 			},
 		},
 		{
-			Name:      "Deterministic ordering - oldest VMs assigned first",
+			Name:      "Deterministic ordering - oldest VM wins when memory is equal (age is tiebreak)",
 			ProjectID: "project-D",
 			Flavors:   []*TestFlavor{m1Small, m1Large},
 			VMs: []*TestVMUsage{
@@ -206,7 +206,7 @@ func TestReportUsageIntegration(t *testing.T) {
 			},
 		},
 		{
-			Name:      "Multiple commitments - fill oldest commitment first",
+			Name:      "Multiple commitments - equal capacity: best-fit uses UUID tiebreak",
 			ProjectID: "project-F",
 			Flavors:   []*TestFlavor{m1Small, m1Large},
 			VMs: []*TestVMUsage{
@@ -214,7 +214,10 @@ func TestReportUsageIntegration(t *testing.T) {
 				newTestVMUsage("vm-002", m1Large, "project-F", "az-a", "host-2", baseTime.Add(1*time.Hour)),
 			},
 			Reservations: []*UsageTestReservation{
-				// Two commitments, 4 units each
+				// Two commitments with identical capacity (4 units × m1Small = 4096 MB each).
+				// BFD picks by smallest remaining that fits; on a tie, UUID tiebreak applies:
+				// "commit-new" < "commit-old" lexicographically, so vm-001 goes to commit-new,
+				// then commit-old is the only remaining option for vm-002.
 				{CommitmentID: "commit-old", Flavor: m1Small, ProjectID: "project-F", AZ: "az-a", Count: 4, StartTime: baseTime.Add(-2 * time.Hour)},
 				{CommitmentID: "commit-new", Flavor: m1Small, ProjectID: "project-F", AZ: "az-a", Count: 4, StartTime: baseTime.Add(-1 * time.Hour)},
 			},
@@ -225,8 +228,8 @@ func TestReportUsageIntegration(t *testing.T) {
 						"az-a": {
 							Usage: 8,
 							VMs: []ExpectedVMUsage{
-								{UUID: "vm-001", CommitmentID: "commit-old", MemoryMB: 4096}, // → oldest commitment
-								{UUID: "vm-002", CommitmentID: "commit-new", MemoryMB: 4096}, // → newer commitment
+								{UUID: "vm-001", CommitmentID: "commit-new", MemoryMB: 4096}, // → UUID tiebreak: "commit-new" < "commit-old"
+								{UUID: "vm-002", CommitmentID: "commit-old", MemoryMB: 4096}, // → only remaining commitment
 							},
 						},
 					},
