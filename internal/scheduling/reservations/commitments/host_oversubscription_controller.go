@@ -132,17 +132,15 @@ func (r *HostOversubscriptionController) checkOversubscription(
 	logger.Info("grace period elapsed, evicting slot", "violations", violations)
 	if !r.Conf.EnableOversubscriptionReservationEviction {
 		logger.Info("eviction disabled — violations detected but eviction skipped (enableOversubscriptionReservationEviction=false)")
-		r.resetFirstSeen(host)
 		return gracePeriod, nil
 	}
 	target := selectEvictionTarget(ctx, allReservations, violations)
 	if target == nil {
 		logger.Info("no evictable slot found — manual intervention required, will retry after grace period")
-		r.resetFirstSeen(host)
 		return gracePeriod, nil
 	}
 
-	if _, err := evictReservation(ctx, r.Client, target); err != nil {
+	if err := evictReservation(ctx, r.Client, target); err != nil {
 		r.updateMonitor(host, az, violations) // keep monitor current on error
 		return 0, err
 	}
@@ -163,7 +161,6 @@ func (r *HostOversubscriptionController) checkOversubscription(
 		r.Monitor.ClearHost(host, az)
 	}
 
-	r.resetFirstSeen(host)
 	return gracePeriod, nil
 }
 
@@ -294,8 +291,9 @@ func computeViolations(allReservations []v1alpha1.Reservation, hv hv1.Hypervisor
 }
 
 // selectEvictionTarget picks the least-disruptive slot to evict: prefers the smallest
-// unallocated slot (no running VMs, easiest to re-place), falling back to the most-idle
-// allocated slot when no unallocated candidates exist.
+// unallocated slot (no running VMs, easiest to re-place), falling back to the allocated slot
+// with the smallest effectively blocked capacity on violated dimensions.
+// In both tiers, slots with a non-zero contribution to violated resources are preferred.
 func selectEvictionTarget(
 	ctx context.Context,
 	allReservations []v1alpha1.Reservation,
@@ -303,7 +301,13 @@ func selectEvictionTarget(
 ) *v1alpha1.Reservation {
 
 	logger := LoggerFromContext(ctx).WithValues("component", "host-oversubscription")
-	var selectedRes *v1alpha1.Reservation
+
+	// Sort violated resource names for deterministic comparator iteration.
+	violatedRNs := make([]hv1.ResourceName, 0, len(violations))
+	for rn := range violations {
+		violatedRNs = append(violatedRNs, rn)
+	}
+	sort.Slice(violatedRNs, func(i, j int) bool { return violatedRNs[i] < violatedRNs[j] })
 
 	var unallocated, allocated []*v1alpha1.Reservation
 	for i := range allReservations {
@@ -321,17 +325,12 @@ func selectEvictionTarget(
 		}
 	}
 
-	// Sort unallocated by memory asc, then CPU asc — smallest slots are easiest to re-place.
+	// Sort unallocated: non-zero contribution to violated dims first, then smallest footprint.
 	sort.SliceStable(unallocated, func(i, j int) bool {
-		ri, rj := unallocated[i].Spec.Resources, unallocated[j].Spec.Resources
-		mi, mj := ri[hv1.ResourceMemory], rj[hv1.ResourceMemory]
-		if c := mi.Cmp(mj); c != 0 {
-			return c < 0
-		}
-		ci, cj := ri[hv1.ResourceCPU], rj[hv1.ResourceCPU]
-		return ci.Cmp(cj) < 0
+		return compareResourceMaps(unallocated[i].Spec.Resources, unallocated[j].Spec.Resources, violatedRNs) < 0
 	})
 
+	var selectedRes *v1alpha1.Reservation
 	if len(unallocated) > 0 {
 		selectedRes = unallocated[0]
 	}
@@ -339,30 +338,28 @@ func selectEvictionTarget(
 	if selectedRes == nil && len(allocated) > 0 {
 		type allocatedEntry struct {
 			res     *v1alpha1.Reservation
-			buckets map[hv1.ResourceName]int64
+			blocked capacity.ResourceMap
 		}
 		entries := make([]allocatedEntry, len(allocated))
 		for i, res := range allocated {
-			unusedCap := capacity.ReservationEffectivelyBlockedCapacity(*res)
-			buckets := make(map[hv1.ResourceName]int64)
-			for rn, total := range res.Spec.Resources {
-				if t := total.Value(); t != 0 {
-					unused := unusedCap[rn]
-					buckets[rn] = unused.Value() * 10 / t
+			entries[i] = allocatedEntry{
+				res:     res,
+				blocked: capacity.ReservationEffectivelyBlockedCapacity(*res),
+			}
+		}
+		// Sort allocated: non-zero blocked capacity on violated dims first, then smallest blocked,
+		// fallback to smallest Spec for fully-confirmed slots (blocked = 0).
+		sort.SliceStable(entries, func(i, j int) bool {
+			if c := compareResourceMaps(entries[i].blocked, entries[j].blocked, violatedRNs); c != 0 {
+				return c < 0
+			}
+			for _, rn := range violatedRNs {
+				si, sj := entries[i].res.Spec.Resources[rn], entries[j].res.Spec.Resources[rn]
+				if c := si.Cmp(sj); c != 0 {
+					return c < 0
 				}
 			}
-			entries[i] = allocatedEntry{res: res, buckets: buckets}
-		}
-		// Sort: 1st by unused mem ratio desc, 2nd by unused CPU ratio desc, 3rd by total mem asc.
-		sort.SliceStable(entries, func(i, j int) bool {
-			if d := entries[i].buckets[hv1.ResourceMemory] - entries[j].buckets[hv1.ResourceMemory]; d != 0 {
-				return d > 0
-			}
-			if d := entries[i].buckets[hv1.ResourceCPU] - entries[j].buckets[hv1.ResourceCPU]; d != 0 {
-				return d > 0
-			}
-			mi, mj := entries[i].res.Spec.Resources[hv1.ResourceMemory], entries[j].res.Spec.Resources[hv1.ResourceMemory]
-			return mi.Cmp(mj) < 0
+			return false
 		})
 		selectedRes = entries[0].res
 	}
@@ -371,23 +368,60 @@ func selectEvictionTarget(
 		logger.Info("no eviction target found")
 		return nil
 	}
-	logger.Info("eviction target selected",
-		"reservation", selectedRes.Name,
-		"total unallocated slots", len(unallocated),
-		"total allocated slots", len(allocated),
-		"slot resources", selectedRes.Spec.Resources,
+	// Use effectively blocked capacity (not Spec) to check whether evicting this slot
+	// would actually free anything on the violated dimensions.
+	// If no candidate contributes (all blocked = 0 for violated dims — e.g. all slots
+	// fully confirmed), eviction cannot resolve the overload.
+	blockedCap := capacity.ReservationEffectivelyBlockedCapacity(*selectedRes)
+	for _, rn := range violatedRNs {
+		if q := blockedCap[rn]; !q.IsZero() {
+			logger.Info("eviction target selected",
+				"reservation", selectedRes.Name,
+				"total unallocated slots", len(unallocated),
+				"total allocated slots", len(allocated),
+				"slot resources", selectedRes.Spec.Resources,
+				"violations", violations,
+			)
+			return selectedRes
+		}
+	}
+	logger.Info("no eviction target can resolve overload — all candidates have zero blocked capacity on violated dimensions",
 		"violations", violations,
 	)
-	return selectedRes
+	return nil
 }
 
-// evictReservation clears Spec.TargetHost, and returns the resources
-// freed (full Spec.Resources — the slot is fully evicted). Status cleanup is left to the reconcile loop.
+// compareResourceMaps is a 3-way comparator over a capacity.ResourceMap for the given
+// resource names: non-zero dimensions sort before zero (the slot can actually free
+// that resource), then smallest-first within each pass.
+func compareResourceMaps(a, b capacity.ResourceMap, rns []hv1.ResourceName) int {
+	for _, rn := range rns {
+		ai, bi := a[rn], b[rn]
+		aiz, biz := ai.IsZero(), bi.IsZero()
+		if aiz != biz {
+			if !aiz {
+				return -1
+			}
+			return 1
+		}
+	}
+	for _, rn := range rns {
+		ai, bi := a[rn], b[rn]
+		if c := ai.Cmp(bi); c != 0 {
+			return c
+		}
+	}
+	return 0
+}
+
+// evictReservation clears Spec.TargetHost. For a confirmed slot the freed capacity is 0
+// (running VMs already appear in hv.Status.Allocation); for an unallocated slot it equals
+// the full Spec.Resources. Status cleanup is left to the reconcile loop.
 func evictReservation(
 	ctx context.Context,
 	c client.Client,
 	res *v1alpha1.Reservation,
-) (map[hv1.ResourceName]resource.Quantity, error) {
+) error {
 
 	logger := LoggerFromContext(ctx).WithValues("component", "host-oversubscription", "reservation", res.Name)
 
@@ -401,7 +435,7 @@ func evictReservation(
 		"resources", old.Spec.Resources)
 	if err := c.Patch(ctx, res, client.MergeFrom(old)); err != nil {
 		logger.Error(err, "failed to patch reservation", "reservation", res.Name)
-		return nil, fmt.Errorf("failed to patch reservation %s: %w", res.Name, err)
+		return fmt.Errorf("failed to patch reservation %s: %w", res.Name, err)
 	}
-	return freed, nil
+	return nil
 }

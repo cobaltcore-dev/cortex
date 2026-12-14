@@ -428,9 +428,11 @@ spec:
           satisfied. Common causes: VM migrations with slot not yet reclaimed, outdated/stale reservations, or out of sync issues.
           If problem remains, inspect the reservations on this host and check the CR/failover controller logs.
 
-    - alert: CortexCommittedResourceHostOversubscribed
-      expr: max by (host, az, resource) (cortex_committed_resource_host_oversubscribed) > 0
-      for: 15m
+    - alert: CortexNovaHostOverloadUnresolved
+      # Fires when a host has been overloaded continuously for 30 minutes.
+      # The reservation controllers cannot resolve the overload automatically.
+      expr: max by (host, az, resource) (cortex_nova_host_overload) > 0
+      for: 30m
       labels:
 {{- if .Values.alerts.persesDashboardBaseURL }}
         persesDashboard: "{{ .Values.alerts.persesDashboardBaseURL }}/cortex_status?var-service=cortex-nova-metrics"
@@ -439,14 +441,15 @@ spec:
         service: cortex
         severity: warning
         support_group: workload-management
-        playbook: docs/support/playbook/cortex/alerts/committed-resource-capacity
+        playbook: docs/support/playbook/cortex/alerts/host-overload-unresolved
       annotations:
-        summary: "Host {{ "{{" }} $labels.host {{ "}}" }} CR slots exceed effective capacity for {{ "{{" }} $labels.resource {{ "}}" }}"
+        summary: "Host {{ "{{" }} $labels.host {{ "}}" }} overloaded for >30m — remediation stalled for {{ "{{" }} $labels.resource {{ "}}" }}"
         description: >
-          Committed resource reservation slots on host {{ "{{" }} $labels.host {{ "}}" }} exceed
-          its effective capacity for {{ "{{" }} $labels.resource {{ "}}" }} by {{ "{{" }} $value | humanize {{ "}}" }}.
-          The oversubscription controller was unable to resolve this by evicting unallocated slots.
-          Inspect the CR reservations on this host and check the oversubscription controller logs.
+          Host {{ "{{" }} $labels.host {{ "}}" }} has been overloaded on {{ "{{" }} $labels.resource {{ "}}" }}
+          by {{ "{{" }} $value | humanize {{ "}}" }} for more than 30 minutes, caused by VMs and/or
+          reservations (e.g. committed resource, failover, in-flight). The oversubscription
+          controller appears unable to resolve this automatically. Inspect the VMs and
+          reservations on this host to identify and resolve the cause.
 
     - alert: CortexCommittedResourceHostOversubscriptionEvictionsHigh
       expr: sum by (az) (increase(cortex_committed_resource_host_oversubscribed_evicted_reservations_total{service="cortex-nova-metrics"}[1h])) > 10
