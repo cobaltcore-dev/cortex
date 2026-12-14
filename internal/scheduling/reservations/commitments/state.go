@@ -304,7 +304,7 @@ func FromReservations(reservations []v1alpha1.Reservation) (*CommitmentState, er
 	}
 
 	// Extract commitment metadata from first reservation
-	first := reservations[0]
+	first := reservations[0] //nolint:gosec // bounds checked by len(reservations) == 0 guard above
 	if first.Spec.CommittedResourceReservation == nil {
 		return nil, errors.New("not a committed resource reservation")
 	}
