@@ -58,15 +58,13 @@ jobs:
             helm/replace-oci-refs.sh "$bundle" > "$bundle/Chart.yaml.tmp" && mv "$bundle/Chart.yaml.tmp" "$bundle/Chart.yaml"
             helm dep update "$bundle"
             if [[ "$name" == "cortex-nova" ]]; then
-              # nova has KVM- and failoverhost-gated rules; render all flavours.
-              helm template "$name" "$bundle"                         | yq 'select(.kind == "PrometheusRule") | .spec' > "rendered/${name}-default.yaml"
-              helm template "$name" "$bundle" --set kvm.enabled=true  | yq 'select(.kind == "PrometheusRule") | .spec' > "rendered/${name}-kvm.yaml"
+              # Render with all feature flags enabled so promtool checks every rule.
               helm template "$name" "$bundle" \
                 --set kvm.enabled=true \
                 --set kvm.failoverHostMatching.enabled=true \
                 --set cortex-scheduling-controllers.conf.failoverhost.drain.enabled=true \
                 --set cortex-scheduling-controllers.conf.failoverhost.completion.enabled=true \
-                | yq 'select(.kind == "PrometheusRule") | .spec' > "rendered/${name}-kvm-failoverhost.yaml"
+                | yq 'select(.kind == "PrometheusRule") | .spec' > "rendered/${name}.yaml"
             else
               helm template "$name" "$bundle" | yq 'select(.kind == "PrometheusRule") | .spec' > "rendered/${name}.yaml"
             fi

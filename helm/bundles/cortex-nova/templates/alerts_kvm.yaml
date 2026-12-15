@@ -500,15 +500,8 @@ spec:
           "processed VM failover reservations") to identify the affected VMs and the reason
           their reservations cannot be created.
 
-{{- $schedConf := ((index .Values "cortex-scheduling-controllers" | default (dict)).conf | default (dict)) }}
-{{- $enabledControllers := ($schedConf.enabledControllers | default (list)) }}
-{{- $failoverhost := ($schedConf.failoverhost | default (dict)) }}
-{{- $failoverHostPartitioningEnabled := has "failover-host-reservations-controller" $enabledControllers }}
-{{- $failoverHostMatchingEnabled := ((.Values.kvm.failoverHostMatching | default (dict)).enabled | default false) }}
-{{- $failoverHostDrainEnabled := and (has "failover-host-drain-controller" $enabledControllers) (($failoverhost.drain | default (dict)).enabled | default false) }}
-{{- $failoverHostCompletionEnabled := and (has "failover-host-completion-controller" $enabledControllers) (($failoverhost.completion | default (dict)).enabled | default false) }}
+{{- $failoverhost := (index .Values "cortex-scheduling-controllers").conf.failoverhost }}
 
-{{- if $failoverHostPartitioningEnabled }}
     - alert: CortexNovaFailoverHostCalculationStalled
       # The failover host controller recomputes its desired reservations on a
       # periodic calculation loop. runs_total only increments when a pass
@@ -567,9 +560,7 @@ spec:
           reason="seeding" means the Nova flavor catalogue could not be listed;
           reason="pathfinding" means the external scheduler lookup failed. Failover host
           reservations are not being refreshed while this persists.
-{{- end }}
 
-{{- if or $failoverHostPartitioningEnabled $failoverHostDrainEnabled $failoverHostCompletionEnabled }}
     - alert: CortexNovaFailoverHostReconcileErrors
       # The reconciler failed to create, update or delete failover host
       # reservations. A sustained error rate means the desired reservations
@@ -593,9 +584,7 @@ spec:
           by the calculation loop are not being applied, so actual reservations drift from
           the desired set. Check the failover-host-controller-reconcile logs and the
           Reservation objects for the affected hosts.
-{{- end }}
 
-{{- if $failoverHostPartitioningEnabled }}
     - alert: CortexNovaFailoverHostSchedulerErrors
       # The path finder asks the external scheduler, per flavor seed, which hosts
       # would accept that flavor. A high fraction of failed requests (transport
@@ -622,9 +611,8 @@ spec:
           path finder are failing (transport errors or non-2xx responses). The path finder
           cannot determine valid evacuation targets, so failover partitions and reservations
           cannot be recomputed. Check that the external scheduler is reachable and healthy.
-{{- end }}
 
-{{- if and $failoverHostMatchingEnabled $failoverHostDrainEnabled }}
+{{- if and .Values.kvm.failoverHostMatching.enabled $failoverhost.drain.enabled }}
     - alert: CortexNovaFailoverHostEvacuationsWithoutReservation
       # An evacuation came in whose source host matched no failover host
       # reservation, so the request fell back to ordinary candidates instead of a
@@ -654,7 +642,7 @@ spec:
           failover host calculation loop is healthy.
 {{- end }}
 
-{{- if $failoverHostDrainEnabled }}
+{{- if $failoverhost.drain.enabled }}
     - alert: CortexNovaFailoverHostReoccupied
       # reservations_reoccupied counts Active, not-in-use failover host
       # reservations whose host has a virtual machine on it. The filter pipeline
@@ -723,7 +711,7 @@ spec:
           and the drain Reschedulings labelled reservations.cortex.cloud/failover-host-drain.
 {{- end }}
 
-{{- if $failoverHostCompletionEnabled }}
+{{- if $failoverhost.completion.enabled }}
     - alert: CortexNovaFailoverHostEvacuationStuck
       # reservations_evacuating counts in-use failover host reservations whose
       # source host does not yet report itself evicted. A transient non-zero value
