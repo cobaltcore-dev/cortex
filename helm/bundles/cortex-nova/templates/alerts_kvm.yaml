@@ -500,6 +500,8 @@ spec:
           "processed VM failover reservations") to identify the affected VMs and the reason
           their reservations cannot be created.
 
+{{- $failoverhost := (index .Values "cortex-scheduling-controllers").conf.failoverhost }}
+
     - alert: CortexNovaFailoverHostCalculationStalled
       # The failover host controller recomputes its desired reservations on a
       # periodic calculation loop. runs_total only increments when a pass
@@ -610,6 +612,7 @@ spec:
           cannot determine valid evacuation targets, so failover partitions and reservations
           cannot be recomputed. Check that the external scheduler is reachable and healthy.
 
+{{- if and .Values.kvm.failoverHostMatching.enabled $failoverhost.drain.enabled }}
     - alert: CortexNovaFailoverHostEvacuationsWithoutReservation
       # An evacuation came in whose source host matched no failover host
       # reservation, so the request fell back to ordinary candidates instead of a
@@ -637,7 +640,9 @@ spec:
           the source hosts have no reserved failover target — check whether their partition
           reserves anything (a partition of fewer than two hosts reserves nothing) and the
           failover host calculation loop is healthy.
+{{- end }}
 
+{{- if $failoverhost.drain.enabled }}
     - alert: CortexNovaFailoverHostReoccupied
       # reservations_reoccupied counts Active, not-in-use failover host
       # reservations whose host has a virtual machine on it. The filter pipeline
@@ -672,6 +677,7 @@ spec:
           filter_failover_host step may be disabled, misconfigured, or not seeing
           the reservation. Check the filter configuration, then move the squatting
           VM off the reserved host manually. Inspect the drain controller logs.
+
     - alert: CortexNovaFailoverHostDrainStuck
       # reservations_draining counts failover host reservations that are present
       # but not yet Active (still draining). A transient non-zero value is normal
@@ -703,6 +709,9 @@ spec:
           held. Until it drains, that host provides no usable failover capacity and
           the reservation will be deleted at its TTL. Check the drain controller logs
           and the drain Reschedulings labelled reservations.cortex.cloud/failover-host-drain.
+{{- end }}
+
+{{- if $failoverhost.completion.enabled }}
     - alert: CortexNovaFailoverHostEvacuationStuck
       # reservations_evacuating counts in-use failover host reservations whose
       # source host does not yet report itself evicted. A transient non-zero value
@@ -734,4 +743,5 @@ spec:
           insufficient capacity on the reserved host, or the source host being
           wedged. Inspect the source host's remaining virtual machines and the
           completion controller logs.
+{{- end }}
 {{- end }}
