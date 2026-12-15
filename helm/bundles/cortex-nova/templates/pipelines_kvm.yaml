@@ -66,11 +66,19 @@ spec:
         {{- end }}
     - name: filter_domain_pinning
       description: |
-        This step pins specific domains to a dedicated set of hypervisors and keeps
-        those hypervisors isolated from all other domains. With an empty
-        domainHypervisors mapping the step is a noop.
+        This step pins specific domains to dedicated Gardener worker pools and keeps
+        the hypervisors in those pools isolated from all other domains. The pool of
+        a hypervisor is read from the `groupLabel` label on its Hypervisor resource.
+        A pinned domain without any matching hypervisor gets no hosts. The
+        deprecated domainHypervisors option pins domains to hostnames instead and
+        must not be combined with domainGroups. With empty mappings the step is a
+        noop.
       params:
-        - {key: domainHypervisors, stringListMapValue: {{ .Values.kvm.filterDomainPinning.domainHypervisors | default dict | toJson }}}
+        - {key: groupLabel, stringValue: {{ .Values.kvm.filterDomainPinning.groupLabel | default "worker.garden.sapcloud.io/group" | quote }}}
+        - {key: domainGroups, stringListMapValue: {{ .Values.kvm.filterDomainPinning.domainGroups | default dict | toJson }}}
+        {{- with .Values.kvm.filterDomainPinning.domainHypervisors }}
+        - {key: domainHypervisors, stringListMapValue: {{ . | toJson }}}
+        {{- end }}
     - name: filter_has_accelerators
       description: |
         This step will filter out hosts without the trait `COMPUTE_ACCELERATORS` if
@@ -281,11 +289,19 @@ spec:
         {{- end }}
     - name: filter_domain_pinning
       description: |
-        This step pins specific domains to a dedicated set of hypervisors and keeps
-        those hypervisors isolated from all other domains. With an empty
-        domainHypervisors mapping the step is a noop.
+        This step pins specific domains to dedicated Gardener worker pools and keeps
+        the hypervisors in those pools isolated from all other domains. The pool of
+        a hypervisor is read from the `groupLabel` label on its Hypervisor resource.
+        A pinned domain without any matching hypervisor gets no hosts. The
+        deprecated domainHypervisors option pins domains to hostnames instead and
+        must not be combined with domainGroups. With empty mappings the step is a
+        noop.
       params:
-        - {key: domainHypervisors, stringListMapValue: {{ .Values.kvm.filterDomainPinning.domainHypervisors | default dict | toJson }}}
+        - {key: groupLabel, stringValue: {{ .Values.kvm.filterDomainPinning.groupLabel | default "worker.garden.sapcloud.io/group" | quote }}}
+        - {key: domainGroups, stringListMapValue: {{ .Values.kvm.filterDomainPinning.domainGroups | default dict | toJson }}}
+        {{- with .Values.kvm.filterDomainPinning.domainHypervisors }}
+        - {key: domainHypervisors, stringListMapValue: {{ . | toJson }}}
+        {{- end }}
     - name: filter_has_accelerators
       description: |
         This step will filter out hosts without the trait `COMPUTE_ACCELERATORS` if

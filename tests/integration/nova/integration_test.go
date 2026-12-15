@@ -590,15 +590,20 @@ func TestIntegration_ExternalCustomerAndDomainPinning(t *testing.T) {
 	const exclusive = "CUSTOM_EXTERNAL_CUSTOMER_EXCLUSIVE"
 	// Topology (all hosts have plenty of free capacity):
 	//   excl-shared-1/2: exclusive, shared external-customer pool
-	//   excl-pinned-a:   exclusive, pinned to iaas-pinned-a
-	//   excl-pinned-b:   exclusive, pinned to iaas-pinned-b
+	//   excl-pinned-a:   exclusive, in worker pool pool-a pinned to iaas-pinned-a
+	//   excl-pinned-b:   exclusive, in worker pool pool-b pinned to iaas-pinned-b
 	//   regular:         no exclusive trait
+	const groupLabel = "worker.garden.sapcloud.io/group"
+	withGroup := func(hv *hv1.Hypervisor, group string) *hv1.Hypervisor {
+		hv.Labels = map[string]string{groupLabel: group}
+		return hv
+	}
 	hypervisors := []*hv1.Hypervisor{
-		newHypervisorWithTraits("excl-shared-1", "64", "0", "128Gi", "0", []string{exclusive}),
-		newHypervisorWithTraits("excl-shared-2", "64", "0", "128Gi", "0", []string{exclusive}),
-		newHypervisorWithTraits("excl-pinned-a", "64", "0", "128Gi", "0", []string{exclusive}),
-		newHypervisorWithTraits("excl-pinned-b", "64", "0", "128Gi", "0", []string{exclusive}),
-		newHypervisor("regular", "64", "0", "128Gi", "0"),
+		withGroup(newHypervisorWithTraits("excl-shared-1", "64", "0", "128Gi", "0", []string{exclusive}), "pool-shared"),
+		withGroup(newHypervisorWithTraits("excl-shared-2", "64", "0", "128Gi", "0", []string{exclusive}), "pool-shared"),
+		withGroup(newHypervisorWithTraits("excl-pinned-a", "64", "0", "128Gi", "0", []string{exclusive}), "pool-a"),
+		withGroup(newHypervisorWithTraits("excl-pinned-b", "64", "0", "128Gi", "0", []string{exclusive}), "pool-b"),
+		withGroup(newHypervisor("regular", "64", "0", "128Gi", "0"), "pool-general"),
 	}
 	allHosts := []string{"excl-shared-1", "excl-shared-2", "excl-pinned-a", "excl-pinned-b", "regular"}
 
@@ -611,7 +616,8 @@ func TestIntegration_ExternalCustomerAndDomainPinning(t *testing.T) {
 					{Key: "allowedDomainNames", StringListValue: new(allowed)},
 				}},
 				{Name: "filter_domain_pinning", Params: v1alpha1.Parameters{
-					{Key: "domainHypervisors", StringListMapValue: new(pinning)},
+					{Key: "groupLabel", StringValue: new(groupLabel)},
+					{Key: "domainGroups", StringListMapValue: new(pinning)},
 				}},
 				{Name: "filter_has_enough_capacity"},
 			},
@@ -620,8 +626,8 @@ func TestIntegration_ExternalCustomerAndDomainPinning(t *testing.T) {
 
 	defaultAllowed := []string{"iaas-pinned-a", "iaas-pinned-b", "iaas-shared-*"}
 	defaultPinning := map[string][]string{
-		"iaas-pinned-a": {"excl-pinned-a"},
-		"iaas-pinned-b": {"excl-pinned-b"},
+		"iaas-pinned-a": {"pool-a"},
+		"iaas-pinned-b": {"pool-b"},
 	}
 
 	tests := []struct {
