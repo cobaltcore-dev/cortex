@@ -116,13 +116,22 @@ kvm:
     # off the CUSTOM_EXTERNAL_CUSTOMER_EXCLUSIVE hosts.
     allowedDomainNames: []
   # Options for the filter_domain_pinning pipeline step, which pins specific domains
-  # to a dedicated set of hypervisors and isolates those hypervisors from all other
-  # domains. The step is always in the pipeline; an empty mapping makes it a noop.
+  # to dedicated Gardener worker pools and isolates the hypervisors in those pools
+  # from all other domains. The step is always in the pipeline; empty mappings make
+  # it a noop.
   filterDomainPinning:
-    # Maps a domain name to the hypervisors (by Hypervisor CRD name, which equals the
-    # compute host name) that the domain may be scheduled on. Domains listed here are
-    # restricted to exactly these hypervisors, and the hypervisors are isolated from
-    # every other domain. Leave empty to make the step a noop.
+    # Hypervisor label holding the Gardener worker pool name. The hypervisor operator
+    # copies it from the Node. worker.garden.sapcloud.io/group is Gardener's older
+    # label; worker.gardener.cloud/pool is the current one.
+    groupLabel: worker.garden.sapcloud.io/group
+    # Maps a domain name to the worker pools the domain may be scheduled on, e.g.
+    #   iaas-foo: [bb632-hana-iaas]
+    # Domains listed here are restricted to hypervisors in these pools (and get no
+    # hosts if none match), and those hypervisors are isolated from every other
+    # domain. Pool names differ per region, so set this per region.
+    domainGroups: {}
+    # Deprecated: use domainGroups. Maps a domain name to hypervisor hostnames. Only
+    # rendered when set; must not be set together with domainGroups.
     domainHypervisors: {}
   # Options for the failover host matching scheduling steps. The
   # filter_failover_host filter keeps new VMs off hosts with a failover host
