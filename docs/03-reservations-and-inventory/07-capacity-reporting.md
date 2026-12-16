@@ -51,12 +51,19 @@ divided across the groups eligible to run on `h`. Failover is the only thing rem
 running workload and committed reservations stay *in* the capacity, but, as the invariant below requires, they
 are **pinned** to the group they belong to rather than left freely contestable.
 
+This pinning is a **reporting-time attribution only** — it decides how installed capacity is *credited* to each
+group in the report. It is not a scheduling constraint: the placement pipeline does not reserve or partition
+hosts along these lines; the report simply reads back wherever workload actually landed.
+
 ### Invariant: reported capacity ≥ usage
 
-Limes requires, per group and AZ, that reported capacity never fall below usage — otherwise utilisation exceeds
-100 % and quota accounting breaks. A split that divided `available(h)` blindly could violate this: tilted far
-enough, it could hand one group's *occupied* or *only-it-can-use* capacity to a sibling, dropping that group
-below what it is demonstrably running.
+Limes requires, per group and AZ, that reported capacity never fall below the group's **usage**. Here *usage*
+means the group's PAYG running workload plus the capacity **committed** (reserved) to it — whether that
+commitment is currently filled by a VM or sitting idle; a VM that fills a committed slot is counted once, under
+committed, not twice. If reported capacity drops below this, utilisation exceeds 100 % and quota accounting
+breaks. A split that divided `available(h)` blindly could violate it: tilted far enough, it could hand one
+group's *occupied* or *only-it-can-use* capacity to a sibling, dropping that group below what it is
+demonstrably running or holds committed.
 
 So only genuinely free capacity is contested. Everything is computed **per host** — mixing a host's capacity
 with per-group AZ totals would overcount across host boundaries and eligibility:
@@ -69,12 +76,14 @@ reported(g)    = Σ_h [ occupied(g, h) + roundRobinShare(g, free(h)) ]
 
 `committedUnused(g, h)` is the group's committed reservation capacity on `h` **minus the part already filled by
 its running VMs** — counting the whole reservation on top of `running` would double-count the VMs occupying it.
-`occupied(g, h)` is pinned to `g`; only `free(h)` is handed to the round-robin split.
+`occupied(g, h)` is pinned to `g`; only `free(h)` is handed to the round-robin split. Summed over hosts,
+`occupied(g)` is exactly the group's **usage** as defined above — PAYG running plus committed, each counted
+once — so the floor the split must respect *is* the Limes usage figure.
 
 Implications:
 
-- **The invariant holds by construction:** `reported(g) ≥ Σ_h occupied(g, h) = running(g) + committedUnused(g)
-  ≥ usage(g)`. No fairness tilt can breach it, because fairness only ever redistributes `free(h)`.
+- **The invariant holds by construction:** `reported(g) ≥ Σ_h occupied(g, h) = usage(g)` (PAYG + committed).
+  No fairness tilt can breach it, because fairness only ever redistributes `free(h)`.
 - **The AZ total is unchanged:** `Σ_g occupied + Σ free = Σ available = total − failover`. Pinning changes the
   division, never the sum.
 - **A group's own idle capacity stays its own:** round-robin only draws a group from hosts it is eligible for,
