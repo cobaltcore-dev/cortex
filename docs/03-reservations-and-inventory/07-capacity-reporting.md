@@ -45,30 +45,59 @@ For every host we start from
 available(h) = total(h) − failover(h)
 ```
 
-and split `available(h)` across the groups eligible to run on `h`. Only **failover** is subtracted.
-Committed-resource reservations are *not* subtracted — committed capacity is installed hardware held for a
-customer and is still capacity; it is attributed to its group by the split. Running VMs are *not* subtracted
-either — those are usage, which Limes derives from the separate report-usage endpoint.
+`total(h)` is the host's installed (empty-datacenter) capacity; `failover(h)` is the capacity held out of
+service for evacuation (see [Failover](#failover-excluded-slots-now-hosts-later)). `available(h)` is then
+divided across the groups eligible to run on `h`. Failover is the only thing removed from the pool outright —
+running workload and committed reservations stay *in* the capacity, but, as the invariant below requires, they
+are **pinned** to the group they belong to rather than left freely contestable.
 
-Two edge cases anchor the model:
+### Invariant: reported capacity ≥ usage
 
-- A host eligible for exactly **one** group receives that host's full `available(h)`, which reduces to
-  *empty-datacenter − failover* — the behaviour that is already correct today for non-shared groups.
-- A **shared** host has its `available(h)` divided into whole slots across the competing groups, with any
-  sub-slot remainder left stranded (a safe, conservative under-count).
+Limes requires, per group and AZ, that reported capacity never fall below usage — otherwise utilisation exceeds
+100 % and quota accounting breaks. A split that divided `available(h)` blindly could violate this: tilted far
+enough, it could hand one group's *occupied* or *only-it-can-use* capacity to a sibling, dropping that group
+below what it is demonstrably running.
 
-The whole-slot division only matters where groups contend for the same host — in today's topology, the
-fixed-ratio groups (e.g. the HANA sizes). A group that shares no hosts — the single-owner case above, which
-includes every variable-ratio group today — simply takes its hosts' full `available(h)` per dimension; how that
-full amount becomes `_instances`, `_ram`, and `_cores` is the subject of
-[Rendering](#rendering-slots-versus-raw) below. So the slot split is applied to the sharing (fixed-ratio)
-groups; the rest is a direct per-dimension sum.
+So only genuinely free capacity is contested. Everything is computed **per host** — mixing a host's capacity
+with per-group AZ totals would overcount across host boundaries and eligibility:
+
+```
+occupied(g, h) = running(g, h) + committedUnused(g, h)
+free(h)        = available(h) − Σ_g occupied(g, h)
+reported(g)    = Σ_h [ occupied(g, h) + roundRobinShare(g, free(h)) ]
+```
+
+`committedUnused(g, h)` is the group's committed reservation capacity on `h` **minus the part already filled by
+its running VMs** — counting the whole reservation on top of `running` would double-count the VMs occupying it.
+`occupied(g, h)` is pinned to `g`; only `free(h)` is handed to the round-robin split.
+
+Implications:
+
+- **The invariant holds by construction:** `reported(g) ≥ Σ_h occupied(g, h) = running(g) + committedUnused(g)
+  ≥ usage(g)`. No fairness tilt can breach it, because fairness only ever redistributes `free(h)`.
+- **The AZ total is unchanged:** `Σ_g occupied + Σ free = Σ available = total − failover`. Pinning changes the
+  division, never the sum.
+- **A group's own idle capacity stays its own:** round-robin only draws a group from hosts it is eligible for,
+  so free capacity on a group's *exclusive* hosts has no competitor and falls to it; only free capacity on
+  *shared* hosts is genuinely contested. A host eligible for exactly one group therefore yields that group its
+  full `available(h)` — reducing to *empty-datacenter − failover*, the behaviour already correct today for
+  non-shared groups.
+- **Stability cost is bounded:** pinning reintroduces a dependence on running workload, but it only *bites*
+  when fairness would otherwise cut a group below its usage; otherwise the floor is slack and the result equals
+  the plain `available(h)` split.
+
+The whole-slot division therefore only matters where groups contend for the same host — in today's topology,
+the fixed-ratio groups (e.g. the HANA sizes). A group that shares no hosts, which includes every variable-ratio
+group today, simply takes its hosts' full `available(h)` per dimension; how that becomes `_instances`, `_ram`,
+and `_cores` is the subject of [Rendering](#rendering-slots-versus-raw). So the slot split is applied to the
+sharing (fixed-ratio) groups; the rest is a direct per-dimension sum.
 
 ### The round-robin split
 
 The split assigns whole, flavor-sized slots to groups so that each chunk of a host is claimed by exactly one
 group. Per group the input is the group's **smallest** flavor as the slot footprint `{memory, cores}` and its
-set of empty-datacenter-eligible candidate hosts; per host the input is `available(h)`.
+set of empty-datacenter-eligible candidate hosts; per host the input is `free(h)` — the contestable capacity
+left after each group's `occupied(g, h)` is pinned (see the invariant above).
 
 1. **Initialise.** For each group keep the candidate hosts that currently fit its footprint, sorted by name.
 2. **Rounds** — repeat until no group can place another slot:
@@ -82,7 +111,7 @@ set of empty-datacenter-eligible candidate hosts; per host the input is `availab
       name. The chosen host's remaining capacity is decremented by the footprint, the slot is recorded for the
       group, and the host is dropped from any group that can no longer fit it.
 3. **Output,** per group: a slot count and the hosts it drew from. Attributed capacity is `slots × footprint`,
-   disjoint by construction.
+   disjoint by construction; any sub-slot remainder on a contested host is left stranded (a safe under-count).
 
 The algorithm is **deterministic** — every ordering has a total tiebreak and the inputs are sorted, so the same
 snapshot always yields the same slot counts. The accepted trade-off is that it equalises slot *turns*, so a
@@ -157,7 +186,8 @@ Limes *pulls* the capacity report, so Cortex never pushes to it; the cost to wat
 ## Consequences
 
 A single disjoint split is the whole model: it replaces the two divergent per-ratio computations and removes
-the need for a separate committed-reserved term, since committed capacity is now inherent in `total − failover`.
+the need for a separate committed-reserved addition, since committed capacity is accounted per host — pinned to
+its group, its unused part counted without double-counting running VMs — within `total − failover`.
 Breakdowns that do not feed the report — per-flavor placeability, running-versus-free splits — are orthogonal
 observability and can remain as metrics.
 
