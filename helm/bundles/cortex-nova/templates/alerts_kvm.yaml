@@ -301,8 +301,13 @@ spec:
       annotations:
         summary: "Nova flavor {{ "{{" }} $labels.flavor_name {{ "}}" }} in group {{ "{{" }} $labels.flavor_group {{ "}}" }} AZ {{ "{{" }} $labels.az {{ "}}" }} became unplaceable"
         description: >
-          The flavor had placeable slots within the last week but now reports 0 slots on an empty datacenter.
-          This indicates a broken flavor configuration.
+          Flavor {{ "{{" }} $labels.flavor_name {{ "}}" }} in group {{ "{{" }} $labels.flavor_group {{ "}}" }} (AZ {{ "{{" }} $labels.az {{ "}}" }})
+          had placeable slots within the last week but now reports 0 slots on an empty datacenter.
+          This indicates the flavor is no longer schedulable, likely due to a hypervisor issue or broken flavor spec in this AZ.
+          Check the capacity dashboard in this AZ and Cortex logs (search for 'flavor has zero total capacity' to get details on the filterSteps).
+{{- if .Values.alerts.prometheusBaseURL }}
+          Placeable slots: {{ .Values.alerts.prometheusBaseURL }}/graph?g0.expr=cortex_committed_resource_capacity_vm_slots_empty_datacenter%7Bflavor_name%3D%22{{ "{{" }} $labels.flavor_name {{ "}}" }}%22%2Cflavor_group%3D%22{{ "{{" }} $labels.flavor_group {{ "}}" }}%22%2Caz%3D%22{{ "{{" }} $labels.az {{ "}}" }}%22%2Cservice%3D%22cortex-nova-metrics%22%7D&g0.range_input=2w
+{{- end }}
 
     - alert: CortexNovaFlavorGroupSmallestFlavorBroken
       expr: |
@@ -320,10 +325,15 @@ spec:
         support_group: workload-management
         playbook: docs/support/playbook/cortex/alerts/committed-resource-capacity
       annotations:
-        summary: "Nova flavor group {{ "{{" }} $labels.flavor_group {{ "}}" }} in AZ {{ "{{" }} $labels.az {{ "}}" }} smallest flavor became unplaceable"
+        summary: "Nova flavor group {{ "{{" }} $labels.flavor_group {{ "}}" }} AZ {{ "{{" }} $labels.az {{ "}}" }} — smallest flavor {{ "{{" }} $labels.flavor_name {{ "}}" }} became unplaceable"
         description: >
-          The smallest flavor of this group had placeable slots within the last week but now reports 0 slots on an empty datacenter.
-          This indicates broken capacity for the entire flavor group.
+          Flavor {{ "{{" }} $labels.flavor_name {{ "}}" }} (smallest in group {{ "{{" }} $labels.flavor_group {{ "}}" }}, AZ {{ "{{" }} $labels.az {{ "}}" }})
+          had placeable slots within the last week but now reports 0 slots on an empty datacenter.
+          This indicates the entire flavor group is no longer schedulable, likely due to a hypervisor issue or broken flavor spec in this AZ.
+          Check the capacity dashboard in this AZ and Cortex logs (search for 'flavor has zero total capacity' to get details on the filterSteps).
+{{- if .Values.alerts.prometheusBaseURL }}
+          Placeable slots: {{ .Values.alerts.prometheusBaseURL }}/graph?g0.expr=cortex_committed_resource_capacity_vm_slots_empty_datacenter%7Bflavor_group%3D%22{{ "{{" }} $labels.flavor_group {{ "}}" }}%22%2Caz%3D%22{{ "{{" }} $labels.az {{ "}}" }}%22%2Cis_smallest%3D%22true%22%2Cservice%3D%22cortex-nova-metrics%22%7D&g0.range_input=2w
+{{- end }}
 
     - alert: CortexNovaCommittedResourceCapacityNotReady
       expr: |
