@@ -50,6 +50,22 @@ type FlavorCapacityStatus struct {
 	TotalCapacityVMSlots int64 `json:"totalCapacityVmSlots,omitempty"`
 }
 
+// AttributedCapacity is the capacity disjointly attributed to a flavor group by the per-host
+// split: the capacity it already owns (running + committed-unused, pinned) plus its fair share
+// of the contested free remainder. Slots is the binding-resource instance count; Resources
+// carries the raw memory (bytes) and cores. The Limes report renders from this — _instances =
+// Slots for every group, and _ram/_cores = Slots for fixed-ratio groups (floored) or raw
+// Resources for variable-ratio groups. See docs/03-reservations-and-inventory/07-capacity-reporting.md.
+type AttributedCapacity struct {
+	// Slots is the number of smallest-flavor instance slots attributed to the group.
+	// +kubebuilder:validation:Optional
+	Slots int64 `json:"slots,omitempty"`
+
+	// Resources is the raw attributed capacity, keyed by resource (memory in bytes, cores count).
+	// +kubebuilder:validation:Optional
+	Resources map[string]resource.Quantity `json:"resources,omitempty"`
+}
+
 // FlavorGroupCapacityStatus defines the observed state of FlavorGroupCapacity.
 type FlavorGroupCapacityStatus struct {
 	// Flavors holds per-flavor capacity data for all flavors in the group.
@@ -69,6 +85,12 @@ type FlavorGroupCapacityStatus struct {
 	// slot unit for ExclusivelyFreeSlots and related capacity fields.
 	// +kubebuilder:validation:Optional
 	SmallestFlavorName string `json:"smallestFlavorName,omitempty"`
+
+	// Attributed is the disjoint capacity attributed to this flavor group by the per-host split
+	// (occupied + contested free). The report renders _instances/_ram/_cores from it. See
+	// AttributedCapacity.
+	// +kubebuilder:validation:Optional
+	Attributed *AttributedCapacity `json:"attributed,omitempty"`
 
 	// TotalCapacity is the installed capacity across all eligible hosts in an empty-datacenter
 	// scenario, expressed as raw resource amounts (bytes for memory, count for cores).

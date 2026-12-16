@@ -95,6 +95,28 @@ spec:
           status:
             description: FlavorGroupCapacityStatus defines the observed state of FlavorGroupCapacity.
             properties:
+              attributed:
+                description: |-
+                  Attributed is the disjoint capacity attributed to this flavor group by the per-host split
+                  (occupied + contested free). The report renders _instances/_ram/_cores from it. See
+                  AttributedCapacity.
+                properties:
+                  resources:
+                    additionalProperties:
+                      anyOf:
+                      - type: integer
+                      - type: string
+                      pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                      x-kubernetes-int-or-string: true
+                    description: Resources is the raw attributed capacity, keyed by
+                      resource (memory in bytes, cores count).
+                    type: object
+                  slots:
+                    description: Slots is the number of smallest-flavor instance slots
+                      attributed to the group.
+                    format: int64
+                    type: integer
+                type: object
               committedCapacity:
                 description: |-
                   CommittedCapacity is the sum of AcceptedAmount across active CommittedResource CRDs,

@@ -168,3 +168,15 @@ func addGroupHostRes(dst map[string]map[string]map[string]int64, group, host str
 	dst[group][host][ResourceMemory] += memV
 	dst[group][host][ResourceCores] += coresV
 }
+
+// toAttributedCapacity converts a split result into the CRD status type (memory as BinarySI
+// bytes, cores as DecimalSI count).
+func toAttributedCapacity(a Attributed) v1alpha1.AttributedCapacity {
+	return v1alpha1.AttributedCapacity{
+		Slots: a.Slots,
+		Resources: map[string]resource.Quantity{
+			ResourceMemory: *resource.NewQuantity(a.Resources[ResourceMemory], resource.BinarySI),
+			ResourceCores:  *resource.NewQuantity(a.Resources[ResourceCores], resource.DecimalSI),
+		},
+	}
+}
