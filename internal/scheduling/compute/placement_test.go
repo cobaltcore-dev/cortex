@@ -67,9 +67,17 @@ func newTestPlacement(p *fakePipeline, g CandidateGatherer) *Placement {
 
 func TestRunPipelineNotFound(t *testing.T) {
 	s := newTestPlacement(&fakePipeline{}, &fakeGatherer{})
-	_, err := s.Run(context.Background(), PlacementRequest{Pipeline: "missing"}, nil, nil)
+	var got error
+	post := func(_ context.Context, _ PlacementRequest, _ PlacementResult, runErr error) error {
+		got = runErr
+		return runErr
+	}
+	_, err := s.Run(context.Background(), PlacementRequest{Pipeline: "missing"}, nil, post)
 	if err == nil {
 		t.Fatal("expected error for missing pipeline, got nil")
+	}
+	if !errors.Is(got, err) {
+		t.Fatalf("expected post-hook to receive the missing pipeline error, got %v", got)
 	}
 }
 

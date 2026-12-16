@@ -36,9 +36,11 @@ type PreHook func(ctx context.Context, req *PlacementRequest) error
 
 // PostHook is a caller-provided side effect executed after the pipeline run,
 // under the scheduling lock (e.g. upserting the VM resource, recording the
-// decision). It receives the typed pipeline result and the pipeline run error,
-// so it can also react to failed runs while still holding the lock. The
-// returned error becomes the error of the run; to propagate a pipeline failure
+// decision). It receives the typed pipeline result and the run error, so it can
+// also react to failed runs while still holding the lock. The run error also
+// covers failures before the pipeline executed (pipeline not found, pre-hook or
+// candidate gathering failures), in which case the result is empty. The
+// returned error becomes the error of the run; to propagate a run failure
 // the hook must return runErr. Non-fatal side effects should log and return nil
 // so the placement decision still stands. A nil PostHook is a no-op and the
 // pipeline run error is returned as-is.
@@ -115,6 +117,19 @@ func (s *Placement) run(
 	post PostHook,
 ) (PlacementResult, error) {
 
+	result, runErr := s.runPipeline(ctx, &req, pre)
+	// The post-hook runs after the pipeline run, under the lock, and decides
+	// how to handle a run error, including failures before the pipeline
+	// executed (e.g. pipeline not found).
+	if post != nil {
+		return result, post(ctx, req, result, runErr)
+	}
+	return result, runErr
+}
+
+// runPipeline runs the pre-hook, gathers candidates if requested and executes
+// the pipeline on the (possibly mutated) request.
+func (s *Placement) runPipeline(ctx context.Context, req *PlacementRequest, pre PreHook) (PlacementResult, error) {
 	log := ctrl.LoggerFrom(ctx)
 
 	pipeline, ok := s.pipelines.GetPipeline(req.Pipeline)
@@ -124,7 +139,7 @@ func (s *Placement) run(
 
 	// The pre-hook runs before the pipeline and may mutate the request.
 	if pre != nil {
-		if err := pre(ctx, &req); err != nil {
+		if err := pre(ctx, req); err != nil {
 			return PlacementResult{}, err
 		}
 	}
@@ -133,17 +148,11 @@ func (s *Placement) run(
 	// weights with every available placement candidate before filtering.
 	if req.GatherAllCandidates {
 		log.V(1).Info("gathering all placement candidates before filtering")
-		if err := s.gatherer.MutateWithAllCandidates(ctx, &req); err != nil {
+		if err := s.gatherer.MutateWithAllCandidates(ctx, req); err != nil {
 			return PlacementResult{}, fmt.Errorf("failed to gather all placement candidates: %w", err)
 		}
 		log.V(1).Info("gathered all placement candidates", "numHosts", len(req.Hosts))
 	}
 
-	result, runErr := pipeline.Run(req)
-	// The post-hook runs after the pipeline run, under the lock, and decides
-	// how to handle a pipeline error.
-	if post != nil {
-		return result, post(ctx, req, result, runErr)
-	}
-	return result, runErr
+	return pipeline.Run(*req)
 }
