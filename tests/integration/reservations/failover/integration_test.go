@@ -53,6 +53,9 @@ func (passthroughGatherer) MutateWithAllCandidates(context.Context, *compute.Pla
 type noopAZResolver struct{}
 
 func (noopAZResolver) Resolve(context.Context, *compute.PlacementRequest) error { return nil }
+func (noopAZResolver) ResolveHost(context.Context, *compute.PlacementRequest, string) error {
+	return nil
+}
 
 // ============================================================================
 // Integration Tests

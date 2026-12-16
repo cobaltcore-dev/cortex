@@ -8,10 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
-	"slices"
 	"sort"
 
-	api "github.com/cobaltcore-dev/cortex/api/external/nova"
 	"github.com/cobaltcore-dev/cortex/internal/scheduling/compute"
 	hv1 "github.com/cobaltcore-dev/openstack-hypervisor-operator/api/v1"
 	vmv1alpha1 "github.com/cobaltcore-dev/vm-operator/api/v1alpha1"
@@ -25,9 +23,7 @@ import (
 // be inferred from the winning host candidate. This lets cortex settle the
 // location up front — even for a placement that finds no host.
 type AZResolver interface {
-	// Resolve fills req.Region and req.AvailabilityZone in place. It is a no-op
-	// for requests cortex does not own a VM for (non-KVM family, or an intent
-	// Nova does not drive). Otherwise it resolves the location in precedence
+	// Resolve fills req.Region and req.AvailabilityZone in place, in precedence
 	// order:
 	//   1. If a VirtualMachine already exists for req.InstanceUUID, its immutable
 	//      region/az are reused, so retries and later intents (migration,
@@ -37,6 +33,10 @@ type AZResolver interface {
 	//   3. Else an az is picked deterministically from the available zones,
 	//      seeded by req.InstanceUUID, so different VMs spread evenly across them.
 	Resolve(ctx context.Context, req *compute.PlacementRequest) error
+	// ResolveHost fills req.Region and req.AvailabilityZone in place from the
+	// topology labels of the given host's Hypervisor, for placements whose
+	// destination is already decided (forced destinations).
+	ResolveHost(ctx context.Context, req *compute.PlacementRequest, host string) error
 }
 
 // azResolver is the default AZResolver backed by the hypervisor inventory: the
@@ -51,14 +51,24 @@ func NewAZResolver(c client.Client) AZResolver {
 
 // Resolve implements AZResolver.
 func (r *azResolver) Resolve(ctx context.Context, req *compute.PlacementRequest) error {
-	// Only resolve where cortex owns the VM: KVM placements driven by a Nova
-	// intent. Everything else keeps whatever location the request already has.
-	if req.HypervisorFamily != api.HypervisorFamilyKVM || !slices.Contains(api.NovaIntents, req.Intent) {
-		return nil
-	}
 	region, az, err := r.resolve(ctx, req.InstanceUUID, req.AvailabilityZone)
 	if err != nil {
 		return err
+	}
+	req.Region, req.AvailabilityZone = region, az
+	return nil
+}
+
+// ResolveHost implements AZResolver. Hypervisors are named after their compute
+// host.
+func (r *azResolver) ResolveHost(ctx context.Context, req *compute.PlacementRequest, host string) error {
+	hv := &hv1.Hypervisor{}
+	if err := r.Get(ctx, client.ObjectKey{Name: host}, hv); err != nil {
+		return fmt.Errorf("failed to get hypervisor %q: %w", host, err)
+	}
+	region, az := hv.Labels[corev1.LabelTopologyRegion], hv.Labels[corev1.LabelTopologyZone]
+	if region == "" || az == "" {
+		return fmt.Errorf("hypervisor %q has no region or availability zone label", host)
 	}
 	req.Region, req.AvailabilityZone = region, az
 	return nil

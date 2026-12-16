@@ -264,15 +264,6 @@ const (
 	HintKeyResourceGroup = "_cortex_resource_group"
 )
 
-// NovaIntents lists all scheduling intents relevant to Nova.
-var NovaIntents = []v1alpha1.SchedulingIntent{
-	LiveMigrationIntent,
-	RebuildIntent,
-	ResizeIntent,
-	EvacuateIntent,
-	CreateIntent,
-}
-
 // GetIntent analyzes the request spec and determines the intent of the scheduling request.
 func (req ExternalSchedulerRequest) GetIntent() (v1alpha1.SchedulingIntent, error) {
 	str, err := req.Spec.Data.GetSchedulerHintStr("_nova_check_type")

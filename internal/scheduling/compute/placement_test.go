@@ -278,3 +278,26 @@ func TestRunWithoutLockDoesNotBlock(t *testing.T) {
 	}
 	close(releaseFirst)
 }
+
+// TestLocked verifies that Locked runs fn under the scheduling lock without
+// running the pipeline, and returns fn's error.
+func TestLocked(t *testing.T) {
+	pipelineRan := false
+	s := newTestPlacement(&fakePipeline{onRun: func(PlacementRequest) { pipelineRan = true }}, &fakeGatherer{})
+	want := errors.New("fn failed")
+	err := s.Locked(context.Background(), func(context.Context) error {
+		if s.mu.TryLock() {
+			t.Error("lock not held while fn runs")
+		}
+		return want
+	})
+	if !errors.Is(err, want) {
+		t.Errorf("err = %v, want %v", err, want)
+	}
+	if pipelineRan {
+		t.Error("pipeline must not run in Locked")
+	}
+	if !s.mu.TryLock() {
+		t.Error("lock not released after Locked")
+	}
+}

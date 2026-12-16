@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	api "github.com/cobaltcore-dev/cortex/api/external/nova"
+	"github.com/cobaltcore-dev/cortex/api/scheduling"
 	"github.com/cobaltcore-dev/cortex/internal/knowledge/datasources/plugins/openstack/identity"
 	"github.com/cobaltcore-dev/cortex/internal/knowledge/datasources/plugins/openstack/nova"
 	"github.com/cobaltcore-dev/cortex/pkg/keystone"
@@ -407,6 +408,8 @@ func CheckDomainNameHintRouting(ctx context.Context, config ChecksConfig) {
 		Pipeline: cfg.Pipeline,
 		Hosts:    hosts,
 		Weights:  weights,
+		// Synthetic probe: must not create a VM resource or claim CR slots.
+		Options: scheduling.Options{ReadOnly: true, SkipInflight: true, SkipCommittedResourceTracking: true},
 		Spec: api.NovaObject[api.NovaSpec]{
 			Data: api.NovaSpec{
 				InstanceUUID: "e2e-domain-hint-check",

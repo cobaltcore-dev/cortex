@@ -50,7 +50,8 @@ type PostHook func(ctx context.Context, req PlacementRequest, result PlacementRe
 // decides, via the hooks it passes, what happens before and after the run.
 type Placement struct {
 	// mu is the single shared scheduling lock, held across the pre-hook, the
-	// pipeline run, and the post-hook in Run. RunWithoutLock bypasses it.
+	// pipeline run, and the post-hook in Run, and across fn in Locked.
+	// RunWithoutLock bypasses it.
 	mu sync.Mutex
 
 	// pipelines resolves pipelines + their config by name.
@@ -84,7 +85,7 @@ func (s *Placement) Run(
 // RunWithoutLock executes the pipeline and hooks WITHOUT acquiring the shared
 // lock. Use this only for read-only runs (e.g. capacity probes) that do not
 // mutate shared scheduling state and can safely run concurrently with a locked
-// run. Either hook may be nil.
+// run, or inside Locked. Either hook may be nil.
 func (s *Placement) RunWithoutLock(
 	ctx context.Context,
 	req PlacementRequest,
@@ -93,6 +94,16 @@ func (s *Placement) RunWithoutLock(
 ) (PlacementResult, error) {
 
 	return s.run(ctx, req, pre, post)
+}
+
+// Locked runs fn while holding the shared scheduling lock. Use this when a
+// caller combines a lock-free run (RunWithoutLock) or a placement decided
+// outside the pipeline (e.g. a forced destination) with writes to shared
+// scheduling state, so they are serialized with locked runs.
+func (s *Placement) Locked(ctx context.Context, fn func(ctx context.Context) error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return fn(ctx)
 }
 
 // run is the shared body of Run and RunWithoutLock. The caller is responsible

@@ -462,8 +462,8 @@ func main() {
 		setupLog.Info("loaded nova API config",
 			"novaLimitHostsToRequest", novaAPIConfig.NovaLimitHostsToRequest)
 		// FailoverMatcher pins an evacuation's gang target to a failover host
-		// reservation after the pipeline runs, as a post-hook under the scheduler
-		// lock (see nova.NewAPI).
+		// reservation after the pipeline runs, under the scheduler lock (see
+		// nova.NewAPI).
 		failoverMatcher := &failoverhost.Matcher{
 			Client:  multiclusterClient,
 			Monitor: failoverHostMatcherMonitor,
