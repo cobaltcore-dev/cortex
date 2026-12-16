@@ -429,14 +429,44 @@ func (c *Reconciler) probeGroup(
 		cur := existingByName[flavor.Name]
 		cur.FlavorName = flavor.Name
 
-		totalVMSlots, totalHosts, totalCandidates, totalErr := c.probeScheduler(ctx, flavor, az, c.config.TotalPipeline, hvByName, true, nil)
-		placeableVMs, placeableHosts, candidates, placeableErr := c.probeScheduler(ctx, flavor, az, c.config.PlaceablePipeline, hvByName, false, blockedByReservations)
+		totalVMSlots, totalHosts, totalCandidates, totalResult, totalErr := c.probeScheduler(ctx, flavor, az, c.config.TotalPipeline, hvByName, true, nil)
+		placeableVMs, placeableHosts, candidates, _, placeableErr := c.probeScheduler(ctx, flavor, az, c.config.PlaceablePipeline, hvByName, false, blockedByReservations)
 
 		if totalErr != nil {
 			allFresh = false
 		} else {
 			cur.TotalCapacityVMSlots = totalVMSlots
 			cur.TotalCapacityHosts = totalHosts
+			if totalVMSlots == 0 {
+				// Log on first occurrence (flavor not yet in CRD) or on regression (was > 0).
+				// Skips subsequent reconciles where the flavor was already recorded as 0.
+				if prev, existed := existingByName[flavor.Name]; !existed || prev.TotalCapacityVMSlots > 0 {
+					hvInAZ := 0
+					for _, hv := range hvByName {
+						if hv.Labels["topology.kubernetes.io/zone"] == az {
+							hvInAZ++
+						}
+					}
+					type filterStep struct {
+						Name      string
+						Remaining int
+					}
+					filterSteps := make([]filterStep, 0, len(totalResult.StepResults))
+					for _, s := range totalResult.StepResults {
+						filterSteps = append(filterSteps, filterStep{Name: s.StepName, Remaining: len(s.Activations)})
+					}
+					logger.Info("flavor has zero total capacity slots on empty datacenter",
+						"flavorGroup", groupName,
+						"az", az,
+						"flavor", flavor.Name,
+						"previousSlots", prev.TotalCapacityVMSlots,
+						"hypervisorsInAZ", hvInAZ,
+						"pipeline", c.config.TotalPipeline,
+						"extraSpecs", flavor.ExtraSpecs,
+						"filterSteps", filterSteps,
+					)
+				}
+			}
 		}
 		if placeableErr != nil {
 			allFresh = false
@@ -798,7 +828,8 @@ func (c *Reconciler) markCRDNotReady(ctx context.Context, groupName, az string) 
 	return nil
 }
 
-// probeScheduler calls the scheduler and returns slot count, host count, and candidate host names.
+// probeScheduler calls the scheduler and returns slot count, host count, candidate host names,
+// and the full pipeline result (carrying StepResults for caller diagnostics).
 // assumeEmptyHosts=true (total probe) assumes empty hosts: raw effective capacity, ignoring both
 // running instances and all reservations. false (placeable probe) subtracts workloads and lets
 // reservations block.
@@ -809,11 +840,11 @@ func (c *Reconciler) probeScheduler(
 	hvByName map[string]hv1.Hypervisor,
 	assumeEmptyHosts bool,
 	blockedByReservations map[string]map[string]int64,
-) (capacity, hosts int64, candidateHosts []string, err error) {
+) (capacity, hosts int64, candidateHosts []string, result sched.PlacementResult, err error) {
 
 	flavorBytes := int64(flavor.MemoryMB) * 1024 * 1024 //nolint:gosec
 	if flavorBytes <= 0 {
-		return 0, 0, nil, fmt.Errorf("flavor %q has invalid memory %d MB", flavor.Name, flavor.MemoryMB)
+		return 0, 0, nil, sched.PlacementResult{}, fmt.Errorf("flavor %q has invalid memory %d MB", flavor.Name, flavor.MemoryMB)
 	}
 	flavorVCPUs := int64(flavor.VCPUs) //nolint:gosec
 
@@ -863,7 +894,7 @@ func (c *Reconciler) probeScheduler(
 		},
 	}, nil, nil)
 	if err != nil {
-		return 0, 0, nil, fmt.Errorf("scheduler call failed (pipeline=%s): %w", pipeline, err)
+		return 0, 0, nil, sched.PlacementResult{}, fmt.Errorf("scheduler call failed (pipeline=%s): %w", pipeline, err)
 	}
 
 	for _, hostName := range out.OrderedHosts {
@@ -900,7 +931,7 @@ func (c *Reconciler) probeScheduler(
 		}
 	}
 	hosts = int64(len(candidateHosts))
-	return capacity, hosts, candidateHosts, nil
+	return capacity, hosts, candidateHosts, out, nil
 }
 
 // blockedResourcesByHost returns total reservation-blocked resources per host.
