@@ -51,6 +51,7 @@ type HTTPAPI interface {
 // interface so the handler can be unit-tested with a mock. *compute.Placement
 // satisfies it.
 type runner interface {
+	Run(ctx context.Context, req compute.PlacementRequest, pre compute.PreHook, post compute.PostHook) (compute.PlacementResult, error)
 	RunWithoutLock(ctx context.Context, req compute.PlacementRequest, pre compute.PreHook, post compute.PostHook) (compute.PlacementResult, error)
 	Locked(ctx context.Context, fn func(ctx context.Context) error) error
 }
@@ -319,27 +320,23 @@ func (httpAPI *httpAPI) placeKVM(ctx context.Context, request api.ExternalSchedu
 	// VM is located wherever its hypervisor is. Non-fatal: on failure we proceed
 	// with the request's original location (mandatory VM creation still fails
 	// later if it needs one).
-	var result compute.PlacementResult
-	var err error
 	if forced {
-		result = forcedResult(ctx, request)
+		result := forcedResult(ctx, request)
 		if result.TargetHost != nil {
-			err = httpAPI.azResolver.ResolveHost(ctx, &schedReq, *result.TargetHost)
+			if err := httpAPI.azResolver.ResolveHost(ctx, &schedReq, *result.TargetHost); err != nil {
+				ctrl.LoggerFrom(ctx).Error(err, "failed to resolve region/availability zone, continuing with request as-is")
+			}
 		}
-	} else {
-		err = httpAPI.azResolver.Resolve(ctx, &schedReq)
+		return result, httpAPI.scheduler.Locked(ctx, func(ctx context.Context) error {
+			return httpAPI.recordPlacement(ctx, request, schedReq, result, nil)
+		})
 	}
-	if err != nil {
+	if err := httpAPI.azResolver.Resolve(ctx, &schedReq); err != nil {
 		ctrl.LoggerFrom(ctx).Error(err, "failed to resolve region/availability zone, continuing with request as-is")
 	}
-	err = httpAPI.scheduler.Locked(ctx, func(ctx context.Context) error {
-		var runErr error
-		if !forced {
-			result, runErr = httpAPI.scheduler.RunWithoutLock(ctx, schedReq, nil, nil)
-		}
+	return httpAPI.scheduler.Run(ctx, schedReq, nil, func(ctx context.Context, schedReq compute.PlacementRequest, result compute.PlacementResult, runErr error) error {
 		return httpAPI.recordPlacement(ctx, request, schedReq, result, runErr)
 	})
-	return result, err
 }
 
 // forcedResult builds the placement result for a forced destination, which

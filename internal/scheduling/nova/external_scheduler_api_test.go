@@ -32,8 +32,21 @@ type mockRunner struct {
 	calls   []string
 }
 
+func (m *mockRunner) Run(ctx context.Context, req compute.PlacementRequest, _ compute.PreHook, post compute.PostHook) (compute.PlacementResult, error) {
+	m.calls = append(m.calls, "Run")
+	result, err := m.result(ctx, req)
+	if post != nil {
+		return result, post(ctx, req, result, err)
+	}
+	return result, err
+}
+
 func (m *mockRunner) RunWithoutLock(ctx context.Context, req compute.PlacementRequest, _ compute.PreHook, _ compute.PostHook) (compute.PlacementResult, error) {
 	m.calls = append(m.calls, "RunWithoutLock")
+	return m.result(ctx, req)
+}
+
+func (m *mockRunner) result(ctx context.Context, req compute.PlacementRequest) (compute.PlacementResult, error) {
 	if m.runFunc != nil {
 		return m.runFunc(ctx, req)
 	}
@@ -1048,7 +1061,7 @@ func TestNovaExternalScheduler_KVMVersusVMware(t *testing.T) {
 		wantCalls  []string
 		wantWrites bool
 	}{
-		{name: "kvm pipeline", hvType: "QEMU", wantCalls: []string{"Lock", "RunWithoutLock", "Unlock"}, wantWrites: true},
+		{name: "kvm pipeline", hvType: "QEMU", wantCalls: []string{"Run"}, wantWrites: true},
 		{name: "kvm forced", hvType: "QEMU", forced: true, wantCalls: []string{"Lock", "Unlock"}, wantWrites: true},
 		{name: "vmware pipeline", hvType: "VMware vCenter Server", wantCalls: []string{"RunWithoutLock"}},
 		{name: "vmware forced", hvType: "VMware vCenter Server", forced: true},

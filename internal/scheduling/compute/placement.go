@@ -85,7 +85,7 @@ func (s *Placement) Run(
 // RunWithoutLock executes the pipeline and hooks WITHOUT acquiring the shared
 // lock. Use this only for read-only runs (e.g. capacity probes) that do not
 // mutate shared scheduling state and can safely run concurrently with a locked
-// run, or inside Locked. Either hook may be nil.
+// run. Either hook may be nil.
 func (s *Placement) RunWithoutLock(
 	ctx context.Context,
 	req PlacementRequest,
@@ -96,10 +96,10 @@ func (s *Placement) RunWithoutLock(
 	return s.run(ctx, req, pre, post)
 }
 
-// Locked runs fn while holding the shared scheduling lock. Use this when a
-// caller combines a lock-free run (RunWithoutLock) or a placement decided
-// outside the pipeline (e.g. a forced destination) with writes to shared
-// scheduling state, so they are serialized with locked runs.
+// Locked runs fn while holding the shared scheduling lock, without running a
+// pipeline. Use this to mutate shared scheduling state for a placement decided
+// outside the pipeline (e.g. a forced destination), so the writes are
+// serialized with locked runs.
 func (s *Placement) Locked(ctx context.Context, fn func(ctx context.Context) error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
