@@ -334,7 +334,10 @@ func TestFeatureGate_CommittedResourceTracking(t *testing.T) {
 		Spec: api.NovaObject[api.NovaSpec]{
 			Data: api.NovaSpec{
 				InstanceUUID: "test-instance",
-				Flavor:       api.NovaObject[api.NovaFlavor]{Data: api.NovaFlavor{Name: flavorName}},
+				Flavor: api.NovaObject[api.NovaFlavor]{Data: api.NovaFlavor{
+					Name:       flavorName,
+					ExtraSpecs: map[string]string{"capabilities:hypervisor_type": "QEMU"},
+				}},
 			},
 		},
 		Context:  api.NovaRequestContext{ProjectID: projectID},
@@ -382,7 +385,7 @@ func TestFeatureGate_CommittedResourceTracking(t *testing.T) {
 			controller.Pipelines["test-pipeline"] = initResult.Pipeline
 
 			// Drive the committed-resource tracking path through the real HTTP API
-			// handler, where the feature gate now lives (as a post-hook).
+			// handler, where the feature gate now lives (in recordPlacement).
 			scheduler := sched.NewPlacement(controller, passthroughGatherer{})
 			crRecorder := crs.Recorder{Client: fakeClient, NoHostFoundCounter: counter}
 			api := newTestAPIWithScheduler(

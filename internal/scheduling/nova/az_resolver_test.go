@@ -8,8 +8,6 @@ import (
 	"fmt"
 	"testing"
 
-	api "github.com/cobaltcore-dev/cortex/api/external/nova"
-	"github.com/cobaltcore-dev/cortex/api/v1alpha1"
 	"github.com/cobaltcore-dev/cortex/internal/scheduling/compute"
 	hv1 "github.com/cobaltcore-dev/openstack-hypervisor-operator/api/v1"
 	vmv1alpha1 "github.com/cobaltcore-dev/vm-operator/api/v1alpha1"
@@ -142,33 +140,31 @@ func TestAZResolverSeededPick(t *testing.T) {
 	}
 }
 
-// TestAZResolverGate asserts Resolve only writes a location for requests cortex
-// owns a VM for (KVM family, Nova-driven intent), and no-ops otherwise.
-func TestAZResolverGate(t *testing.T) {
+// TestAZResolverResolveHost asserts the location is taken from the given host's
+// hypervisor labels, and that unknown or unlabeled hosts error.
+func TestAZResolverResolveHost(t *testing.T) {
+	r := azTestResolver(t,
+		azTestHypervisor("hv-a", "region-1", "az-a"),
+		azTestHypervisor("hv-b", "region-1", ""),
+	)
 	tests := []struct {
-		name         string
-		family       api.HypervisorFamily
-		intent       v1alpha1.SchedulingIntent
-		wantResolved bool
+		host    string
+		wantAZ  string
+		wantErr bool
 	}{
-		{"kvm create resolves", api.HypervisorFamilyKVM, api.CreateIntent, true},
-		{"kvm evacuate resolves", api.HypervisorFamilyKVM, api.EvacuateIntent, true},
-		{"vmware skipped", api.HypervisorFamilyVMware, api.CreateIntent, false},
-		{"non-nova intent skipped", api.HypervisorFamilyKVM, api.ReserveForCommittedResourceIntent, false},
+		{host: "hv-a", wantAZ: "az-a"},
+		{host: "hv-b", wantErr: true},
+		{host: "hv-missing", wantErr: true},
 	}
 	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			r := azTestResolver(t, azTestHypervisor("hv-a", "region-1", "az-a"))
-			req := compute.PlacementRequest{InstanceUUID: "vm-1", Intent: tt.intent, HypervisorFamily: tt.family}
-			if err := r.Resolve(context.Background(), &req); err != nil {
-				t.Fatalf("Resolve: %v", err)
+		t.Run(tt.host, func(t *testing.T) {
+			req := compute.PlacementRequest{AvailabilityZone: "az-requested"}
+			err := r.ResolveHost(context.Background(), &req, tt.host)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("err = %v, wantErr %v", err, tt.wantErr)
 			}
-			resolved := req.Region != "" && req.AvailabilityZone != ""
-			if resolved != tt.wantResolved {
-				t.Fatalf("resolved=%v (region=%q az=%q), want resolved=%v", resolved, req.Region, req.AvailabilityZone, tt.wantResolved)
-			}
-			if tt.wantResolved && (req.Region != "region-1" || req.AvailabilityZone != "az-a") {
-				t.Errorf("region/az = %q/%q, want region-1/az-a", req.Region, req.AvailabilityZone)
+			if !tt.wantErr && (req.Region != "region-1" || req.AvailabilityZone != tt.wantAZ) {
+				t.Errorf("region/az = %q/%q, want region-1/%s", req.Region, req.AvailabilityZone, tt.wantAZ)
 			}
 		})
 	}

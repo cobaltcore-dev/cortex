@@ -50,7 +50,8 @@ type PostHook func(ctx context.Context, req PlacementRequest, result PlacementRe
 // decides, via the hooks it passes, what happens before and after the run.
 type Placement struct {
 	// mu is the single shared scheduling lock, held across the pre-hook, the
-	// pipeline run, and the post-hook in Run. RunWithoutLock bypasses it.
+	// pipeline run, and the post-hook in Run, and across fn in Locked.
+	// RunWithoutLock bypasses it.
 	mu sync.Mutex
 
 	// pipelines resolves pipelines + their config by name.
@@ -93,6 +94,16 @@ func (s *Placement) RunWithoutLock(
 ) (PlacementResult, error) {
 
 	return s.run(ctx, req, pre, post)
+}
+
+// Locked runs fn while holding the shared scheduling lock, without running a
+// pipeline. Use this to mutate shared scheduling state for a placement decided
+// outside the pipeline (e.g. a forced destination), so the writes are
+// serialized with locked runs.
+func (s *Placement) Locked(ctx context.Context, fn func(ctx context.Context) error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return fn(ctx)
 }
 
 // run is the shared body of Run and RunWithoutLock. The caller is responsible

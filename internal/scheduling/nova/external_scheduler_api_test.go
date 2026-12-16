@@ -10,6 +10,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -18,27 +19,48 @@ import (
 	scheduling "github.com/cobaltcore-dev/cortex/internal/scheduling/lib"
 	"github.com/cobaltcore-dev/cortex/internal/scheduling/nova/crs"
 	vmopv1alpha1 "github.com/cobaltcore-dev/vm-operator/api/v1alpha1"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
 // mockRunner is a test double for the scheduler the HTTP API depends on. runFunc
-// receives the mapped request and may invoke the post-hook to exercise the
-// handler's side-effect path; it returns the result/error the handler sees.
+// receives the mapped request and returns the result/error the handler sees.
+// calls records which runner methods were invoked.
 type mockRunner struct {
-	runFunc func(ctx context.Context, req compute.PlacementRequest, post compute.PostHook) (compute.PlacementResult, error)
+	runFunc func(ctx context.Context, req compute.PlacementRequest) (compute.PlacementResult, error)
+	calls   []string
 }
 
 func (m *mockRunner) Run(ctx context.Context, req compute.PlacementRequest, _ compute.PreHook, post compute.PostHook) (compute.PlacementResult, error) {
+	m.calls = append(m.calls, "Run")
+	result, err := m.result(ctx, req)
+	if post != nil {
+		return result, post(ctx, req, result, err)
+	}
+	return result, err
+}
+
+func (m *mockRunner) RunWithoutLock(ctx context.Context, req compute.PlacementRequest, _ compute.PreHook, _ compute.PostHook) (compute.PlacementResult, error) {
+	m.calls = append(m.calls, "RunWithoutLock")
+	return m.result(ctx, req)
+}
+
+func (m *mockRunner) result(ctx context.Context, req compute.PlacementRequest) (compute.PlacementResult, error) {
 	if m.runFunc != nil {
-		return m.runFunc(ctx, req, post)
+		return m.runFunc(ctx, req)
 	}
 	return compute.PlacementResult{}, nil
 }
 
+func (m *mockRunner) Locked(ctx context.Context, fn func(ctx context.Context) error) error {
+	m.calls = append(m.calls, "Lock")
+	defer func() { m.calls = append(m.calls, "Unlock") }()
+	return fn(ctx)
+}
+
 // newTestAPI builds an *httpAPI with the given config and mock runner, leaving
-// the side-effect handlers nil (the handler tests that need them set runFunc to
-// not invoke the post-hook, or provide their own).
+// the side-effect handlers nil.
 func newTestAPI(config HTTPAPIConfig, r runner) *httpAPI {
 	return &httpAPI{
 		monitor:    scheduling.NewSchedulerMonitor(),
@@ -49,8 +71,8 @@ func newTestAPI(config HTTPAPIConfig, r runner) *httpAPI {
 }
 
 // newTestAPIWithScheduler builds an *httpAPI over a real compute.Placement plus
-// the CR recorder and feature gates, for tests that exercise the committed-
-// resource post-hook end-to-end.
+// the CR recorder and feature gates, for tests that exercise committed-resource
+// tracking in recordPlacement end-to-end.
 func newTestAPIWithScheduler(config HTTPAPIConfig, scheduler runner, crRecorder crs.Recorder, featureGates FeatureGates) *httpAPI {
 	return &httpAPI{
 		monitor:      scheduling.NewSchedulerMonitor(),
@@ -67,6 +89,9 @@ func newTestAPIWithScheduler(config HTTPAPIConfig, scheduler runner, crRecorder 
 type noopAZResolver struct{}
 
 func (noopAZResolver) Resolve(context.Context, *compute.PlacementRequest) error { return nil }
+func (noopAZResolver) ResolveHost(context.Context, *compute.PlacementRequest, string) error {
+	return nil
+}
 
 // passthroughGatherer is a CandidateGatherer that leaves the request's hosts
 // unchanged (tests seed their own host sets).
@@ -93,6 +118,11 @@ func (s *stubAZResolver) Resolve(_ context.Context, req *compute.PlacementReques
 	}
 	req.Region, req.AvailabilityZone = s.region, s.az
 	return nil
+}
+
+func (s *stubAZResolver) ResolveHost(_ context.Context, req *compute.PlacementRequest, _ string) error {
+	req.Region, req.AvailabilityZone = s.region, s.az
+	return s.err
 }
 
 func TestNewAPI(t *testing.T) {
@@ -303,7 +333,7 @@ func TestHTTPAPI_NovaExternalScheduler(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			r := &mockRunner{
-				runFunc: func(_ context.Context, _ compute.PlacementRequest, _ compute.PostHook) (compute.PlacementResult, error) {
+				runFunc: func(_ context.Context, _ compute.PlacementRequest) (compute.PlacementResult, error) {
 					if tt.processDecisionErr != nil {
 						return compute.PlacementResult{}, tt.processDecisionErr
 					}
@@ -357,7 +387,7 @@ func TestHTTPAPI_NovaExternalScheduler_EmptyHostsSerializedAsArray(t *testing.T)
 	// response must serialize hosts as an empty array, not null, since Nova's
 	// schema requires an array.
 	r := &mockRunner{
-		runFunc: func(context.Context, compute.PlacementRequest, compute.PostHook) (compute.PlacementResult, error) {
+		runFunc: func(context.Context, compute.PlacementRequest) (compute.PlacementResult, error) {
 			return compute.PlacementResult{OrderedHosts: nil}, nil
 		},
 	}
@@ -395,7 +425,7 @@ func TestHTTPAPI_NovaExternalScheduler_EmptyHostsSerializedAsArray(t *testing.T)
 func TestHTTPAPI_NovaExternalScheduler_RequestMapping(t *testing.T) {
 	var captured compute.PlacementRequest
 	r := &mockRunner{
-		runFunc: func(_ context.Context, req compute.PlacementRequest, _ compute.PostHook) (compute.PlacementResult, error) {
+		runFunc: func(_ context.Context, req compute.PlacementRequest) (compute.PlacementResult, error) {
 			captured = req
 			return compute.PlacementResult{OrderedHosts: []string{"host1"}}, nil
 		},
@@ -465,7 +495,7 @@ func TestHTTPAPI_NovaExternalScheduler_ForcedDestination(t *testing.T) {
 
 	schedulerCalled := false
 	r := &mockRunner{
-		runFunc: func(context.Context, compute.PlacementRequest, compute.PostHook) (compute.PlacementResult, error) {
+		runFunc: func(context.Context, compute.PlacementRequest) (compute.PlacementResult, error) {
 			schedulerCalled = true
 			return compute.PlacementResult{}, nil
 		},
@@ -515,7 +545,7 @@ func TestHTTPAPI_NovaExternalScheduler_ForcedDestinationNoWeights(t *testing.T) 
 
 	schedulerCalled := false
 	r := &mockRunner{
-		runFunc: func(context.Context, compute.PlacementRequest, compute.PostHook) (compute.PlacementResult, error) {
+		runFunc: func(context.Context, compute.PlacementRequest) (compute.PlacementResult, error) {
 			schedulerCalled = true
 			return compute.PlacementResult{}, nil
 		},
@@ -568,7 +598,7 @@ func TestHTTPAPI_NovaExternalScheduler_ForcedDestinationDisabled(t *testing.T) {
 
 	schedulerCalled := false
 	r := &mockRunner{
-		runFunc: func(context.Context, compute.PlacementRequest, compute.PostHook) (compute.PlacementResult, error) {
+		runFunc: func(context.Context, compute.PlacementRequest) (compute.PlacementResult, error) {
 			schedulerCalled = true
 			return compute.PlacementResult{}, nil
 		},
@@ -974,16 +1004,10 @@ func TestNovaExternalScheduler_ResolvesAZForInitialPlacement(t *testing.T) {
 	resolver := &stubAZResolver{region: "region-9", az: "az-9"}
 
 	var gotReq compute.PlacementRequest
-	runner := &mockRunner{runFunc: func(ctx context.Context, req compute.PlacementRequest, post compute.PostHook) (compute.PlacementResult, error) {
+	runner := &mockRunner{runFunc: func(_ context.Context, req compute.PlacementRequest) (compute.PlacementResult, error) {
 		gotReq = req
 		targetHost := "compute-x"
-		result := compute.PlacementResult{TargetHost: &targetHost, OrderedHosts: []string{targetHost}}
-		if post != nil {
-			if err := post(ctx, req, result, nil); err != nil {
-				return compute.PlacementResult{}, err
-			}
-		}
-		return result, nil
+		return compute.PlacementResult{TargetHost: &targetHost, OrderedHosts: []string{targetHost}}, nil
 	}}
 
 	api := &httpAPI{
@@ -1022,5 +1046,82 @@ func TestNovaExternalScheduler_ResolvesAZForInitialPlacement(t *testing.T) {
 	}
 	if vm.Spec.Region != "region-9" || vm.Spec.AZ != "az-9" {
 		t.Errorf("vm region/az = %q/%q, want region-9/az-9", vm.Spec.Region, vm.Spec.AZ)
+	}
+}
+
+// TestNovaExternalScheduler_KVMVersusVMware verifies that only KVM placements
+// touch resources (VM resource, committed resources), always under the
+// scheduler lock, also for forced destinations that skip the pipeline. VMware
+// placements run without the lock and touch nothing.
+func TestNovaExternalScheduler_KVMVersusVMware(t *testing.T) {
+	tests := []struct {
+		name       string
+		hvType     string
+		forced     bool
+		wantCalls  []string
+		wantWrites bool
+	}{
+		{name: "kvm pipeline", hvType: "QEMU", wantCalls: []string{"Run"}, wantWrites: true},
+		{name: "kvm forced", hvType: "QEMU", forced: true, wantCalls: []string{"Lock", "Unlock"}, wantWrites: true},
+		{name: "vmware pipeline", hvType: "VMware vCenter Server", wantCalls: []string{"RunWithoutLock"}},
+		{name: "vmware forced", hvType: "VMware vCenter Server", forced: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fakeClient := fake.NewClientBuilder().
+				WithScheme(vmTestScheme(t)).
+				WithObjects(azTestHypervisor("host2", "region-1", "az-1")).
+				Build()
+			runner := &mockRunner{runFunc: func(context.Context, compute.PlacementRequest) (compute.PlacementResult, error) {
+				targetHost := "host2"
+				return compute.PlacementResult{TargetHost: &targetHost, OrderedHosts: []string{targetHost}}, nil
+			}}
+			// Without flavor group knowledge, every recorded placement is counted
+			// as an error, which is enough to observe that it was recorded.
+			placements := crs.NewPlacementCounter()
+			api := &httpAPI{
+				monitor:      scheduling.NewSchedulerMonitor(),
+				scheduler:    runner,
+				vmHandler:    &VirtualMachineHandler{Client: fakeClient},
+				azResolver:   NewAZResolver(fakeClient),
+				crRecorder:   crs.Recorder{Client: fakeClient, PlacementCounter: placements},
+				featureGates: FeatureGates{VirtualMachineCreation: true, CommittedResourceTracking: true},
+			}
+
+			reqData := novaapi.ExternalSchedulerRequest{
+				Hosts:    []novaapi.ExternalSchedulerHost{{ComputeHost: "host1"}, {ComputeHost: "host2"}},
+				Weights:  map[string]float64{"host1": 1, "host2": 1},
+				Pipeline: "test-pipeline",
+			}
+			reqData.Spec.Data.InstanceUUID = "vm-1"
+			reqData.Spec.Data.Flavor.Data.ExtraSpecs = map[string]string{"capabilities:hypervisor_type": tt.hvType}
+			if tt.forced {
+				reqData.Spec.Data.ForceHosts = &[]string{"host2"}
+			}
+			body, err := json.Marshal(reqData)
+			if err != nil {
+				t.Fatalf("marshal: %v", err)
+			}
+			w := httptest.NewRecorder()
+			api.NovaExternalScheduler(w, httptest.NewRequest(http.MethodPost, "/scheduler/nova/external", bytes.NewReader(body)))
+
+			if w.Code != http.StatusOK || strings.TrimSpace(w.Body.String()) != `{"hosts":["host2"]}` {
+				t.Fatalf("status/body = %d/%s, want 200 with hosts [host2]", w.Code, w.Body.String())
+			}
+			if !slices.Equal(runner.calls, tt.wantCalls) {
+				t.Errorf("runner calls = %v, want %v", runner.calls, tt.wantCalls)
+			}
+			vm := &vmopv1alpha1.VirtualMachine{}
+			err = fakeClient.Get(context.Background(), client.ObjectKey{Name: "vm-1"}, vm)
+			if tt.wantWrites && (err != nil || vm.Spec.Region != "region-1" || vm.Spec.AZ != "az-1") {
+				t.Errorf("vm region/az = %q/%q (err %v), want region-1/az-1", vm.Spec.Region, vm.Spec.AZ, err)
+			}
+			if !tt.wantWrites && err == nil {
+				t.Error("vm resource must not be created")
+			}
+			if recorded := testutil.CollectAndCount(placements) > 0; recorded != tt.wantWrites {
+				t.Errorf("committed resource placement recorded = %v, want %v", recorded, tt.wantWrites)
+			}
+		})
 	}
 }

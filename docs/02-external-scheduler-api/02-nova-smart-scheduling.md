@@ -35,7 +35,10 @@ Two things run *before* the normal pipeline, because they are operator escape ha
 
 - **Forced destination.** If the request carries a forced host and `ForcedDestinationEnabled` is set (the
   default), Cortex returns those hosts directly and skips filtering and weighing entirely. This runs
-  before the "can we schedule this?" check because Nova may not send weights for a forced request.
+  before the "can we schedule this?" check because Nova may not send weights for a forced request. For
+  KVM, the forced placement is still recorded (VM resource, committed resources) under the scheduler
+  lock, with the VM's region/AZ taken from the forced host's `Hypervisor`. If that `Hypervisor` or its
+  topology labels are missing and VM creation is mandatory, the request fails.
 - **Evacuation shuffle.** For an evacuation intent, `EvacuationShuffleK` randomly reorders the top `k`
   hosts, so a wave of evacuations does not stampede every VM onto the same "best" host. Set it to `0` to
   disable.
