@@ -640,6 +640,43 @@ func (c *Reconciler) reconcileAZ(
 		}
 	}
 
+	// New model (docs/03-reservations-and-inventory/07-capacity-reporting.md): one disjoint
+	// per-host split of available(h) = total − failover, with running + committed-unused pinned
+	// per group as occupied (the capacity ≥ usage floor). Computed here during the transition;
+	// hoist to reconcileAll once the legacy split above is removed.
+	var reservationList v1alpha1.ReservationList
+	if err := c.client.List(ctx, &reservationList); err != nil {
+		logger.Error(err, "failed to list reservations for attribution", "az", az)
+	}
+	available := availableByHost(hvByName, reservationList.Items)
+	var vms []reservations.VM
+	if c.vmSource != nil {
+		hvs := make([]hv1.Hypervisor, 0, len(hvByName))
+		for _, hv := range hvByName {
+			hvs = append(hvs, hv)
+		}
+		vms, _ = c.vmSource.ListVMsOnHypervisors(ctx, &hv1.HypervisorList{Items: hvs}, true)
+	}
+	occupied := mergeOccupied(
+		runningByGroupHost(vms, flavorGroups),
+		committedUnusedByGroupHost(reservationList.Items, flavorGroups),
+	)
+	attributionInputs := make([]GroupInput, 0, len(results))
+	for _, r := range results {
+		if !r.allFresh {
+			continue
+		}
+		attributionInputs = append(attributionInputs, GroupInput{
+			Name: r.groupName,
+			FlavorResources: map[string]int64{
+				ResourceMemory: int64(r.groupData.SmallestFlavor.MemoryMB) * 1024 * 1024, //nolint:gosec // flavor memory bounded by specs
+				ResourceCores:  int64(r.groupData.SmallestFlavor.VCPUs),                  //nolint:gosec // vCPUs bounded by specs
+			},
+			CandidateHosts: r.smallestTotalCandidates,
+		})
+	}
+	attributed := SplitWithFloor(attributionInputs, available, occupied)
+
 	for _, r := range results {
 		if !r.allFresh {
 			if err := c.markCRDNotReady(ctx, r.groupName, az); err != nil {
@@ -656,6 +693,7 @@ func (c *Reconciler) reconcileAZ(
 			rawExclusiveByGroup[r.groupName],
 			committedByGroupAZ[vmUsageKey{r.groupName, az}],
 			failoverByGroupAZ[vmUsageKey{r.groupName, az}],
+			toAttributedCapacity(attributed[r.groupName]),
 		); err != nil {
 			logger.Error(err, "failed to write FlavorGroupCapacity CRD",
 				"flavorGroup", r.groupName, "az", az)
@@ -724,6 +762,7 @@ func (c *Reconciler) writeCRD(
 	exclusivelyRawRes map[string]int64,
 	committedRes map[string]int64,
 	failoverRes map[string]int64,
+	attributed v1alpha1.AttributedCapacity,
 ) error {
 
 	crdName := crdNameFor(groupName, az)
@@ -785,6 +824,7 @@ func (c *Reconciler) writeCRD(
 			existing.Status.RunningSlots = flavorSlots(usage.resources, flavorMemBytes, flavorVCPUs)
 		}
 	}
+	existing.Status.Attributed = &attributed
 	existing.Status.LastReconcileAt = metav1.Now()
 
 	freshCondition := metav1.Condition{

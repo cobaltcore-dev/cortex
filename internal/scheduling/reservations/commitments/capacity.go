@@ -31,19 +31,6 @@ func quantityValue(m map[string]resource.Quantity, key string) int64 {
 	return 0
 }
 
-// smallestFlavorTotalSlots returns the empty-datacenter VM slot count of the group's smallest
-// flavor — the installed slot capacity if the whole eligible host pool held only that flavor.
-// The bool is false when the smallest flavor is unset or missing from the flavor list, letting
-// the caller refuse to serve a zero rather than silently dropping the group's HANA capacity.
-func smallestFlavorTotalSlots(crd *v1alpha1.FlavorGroupCapacity) (int64, bool) {
-	for _, f := range crd.Status.Flavors {
-		if f.FlavorName == crd.Status.SmallestFlavorName {
-			return f.TotalCapacityVMSlots, true
-		}
-	}
-	return 0, false
-}
-
 // CapacityCalculator computes capacity reports for Limes LIQUID API.
 type CapacityCalculator struct {
 	client client.Client
@@ -54,15 +41,13 @@ func NewCapacityCalculator(client client.Client, conf APIConfig) *CapacityCalcul
 	return &CapacityCalculator{client: client, conf: conf}
 }
 
-// CalculateCapacity computes per-AZ capacity for all flavor groups.
-// For each flavor group, three resources are reported: _ram, _cores, _instances.
-// All values are read from FlavorGroupCapacity CRDs pre-computed by the capacity controller:
-//   - Fixed-ratio groups (e.g. HANA): installed empty-datacenter capacity minus the failover
-//     carve-out (TotalCapacity / smallest-flavor TotalCapacityVMSlots, less the failover slice).
-//   - Variable-ratio groups: RunningSlots + ExclusivelyFreeCapacity + ExclusivelyCommittedReserved,
-//     with the _ram raw byte path preferred when available. Failover reservations are excluded.
-//   - Usage: always None. Limes derives project usage from the separate Report-Usage endpoint, so
-//     a usage value here is unused and would only invite misinterpretation of reserved capacity.
+// CalculateCapacity computes per-AZ capacity for all flavor groups from the disjoint attribution
+// (Status.Attributed) the capacity controller pre-computes: reported = occupied (running +
+// committed-unused) + contested free, with failover already excluded. For each group three
+// resources are reported — _instances/_ram/_cores — rendered per group type: fixed-ratio groups
+// report in smallest-flavor slots, variable-ratio groups report raw memory/cores. Usage is always
+// None (Limes derives it from the separate Report-Usage endpoint). See
+// docs/03-reservations-and-inventory/07-capacity-reporting.md.
 func (c *CapacityCalculator) CalculateCapacity(ctx context.Context, req liquid.ServiceCapacityRequest) (liquid.ServiceCapacityReport, error) {
 	flavorGroups, err := knowledge.GetAllFlavorGroups(ctx, c.client, nil)
 	if err != nil {
@@ -108,8 +93,7 @@ func (c *CapacityCalculator) CalculateCapacity(ctx context.Context, req liquid.S
 		for _, az := range req.AllAZs {
 			crd, ok := crdByKey[groupAZKey{groupName, string(az)}]
 			if !ok {
-				zero := &liquid.AZResourceCapacityReport{Capacity: 0}
-				ramAZCapacity[az] = zero
+				ramAZCapacity[az] = &liquid.AZResourceCapacityReport{Capacity: 0}
 				coresAZCapacity[az] = &liquid.AZResourceCapacityReport{Capacity: 0}
 				instancesAZCapacity[az] = &liquid.AZResourceCapacityReport{Capacity: 0}
 				continue
@@ -119,85 +103,37 @@ func (c *CapacityCalculator) CalculateCapacity(ctx context.Context, req liquid.S
 				return liquid.ServiceCapacityReport{}, fmt.Errorf("%w: flavorGroup=%s az=%s", ErrCapacityNotReady, groupName, string(az))
 			}
 
-			// ExclusivelyFreeSlots is pre-computed by the controller using min(memSlots, cpuSlots).
-			exclusiveFreeSlots := uint64(crd.Status.ExclusivelyFreeSlots) //nolint:gosec
-
-			// Reservation-blocked capacity (neither running nor free) is split into two disjoint
-			// buckets by the controller. Committed-resource reservations hold installed hardware for
-			// a customer and stay in reported capacity; failover reservations hold hardware out of
-			// service for host evacuation and are excluded.
-			committedReservedSlots := uint64(crd.Status.ExclusivelyCommittedReservedSlots) //nolint:gosec
-			committedReservedCores := quantityValue(crd.Status.ExclusivelyCommittedReservedCapacity, coresKey)
-			committedReservedMemBytes := quantityValue(crd.Status.ExclusivelyCommittedReservedCapacity, memKey)
-			failoverMemBytes := quantityValue(crd.Status.ExclusivelyFailoverReservedCapacity, memKey)
-
-			// Instances capacity. Fixed-ratio groups report installed empty-datacenter slots minus the
-			// failover carve-out; the running + free + committed summation underreports HANA in
-			// practice. Variable-ratio groups keep the summation, using RunningSlots (not
-			// RunningInstances) so a VM larger than the smallest flavor counts as the several slots it
-			// occupies.
-			var instancesCapacity uint64
-			if groupData.HasFixedRamCoreRatio() {
-				totalSlots, ok := smallestFlavorTotalSlots(crd)
-				if !ok {
-					// A Ready CRD must expose its smallest flavor's empty-datacenter slots; without
-					// them the fixed-ratio path would report zero HANA capacity for the whole AZ.
-					// Treat the gap like a failed probe rather than serving a bogus zero.
-					return liquid.ServiceCapacityReport{}, fmt.Errorf("%w: flavorGroup=%s az=%s smallest flavor %q total slots unavailable", ErrCapacityNotReady, groupName, string(az), crd.Status.SmallestFlavorName)
-				}
-				instancesCapacity = uint64(max(totalSlots-crd.Status.ExclusivelyFailoverReservedSlots, 0))
-			} else {
-				runningSlots := uint64(crd.Status.RunningSlots) //nolint:gosec
-				instancesCapacity = runningSlots + exclusiveFreeSlots + committedReservedSlots
+			// Render from the disjoint attribution the capacity controller computed: reported =
+			// occupied (running + committed-unused) + contested free, with failover already excluded.
+			// Fixed-ratio groups report in smallest-flavor slots (1 ram unit == 1 slot, cores =
+			// slots × cores-per-slot); variable-ratio groups report raw memory/cores — never
+			// slots × smallest-flavor, which would undercount the non-binding dimension.
+			var slots uint64
+			var rawMem, rawCores int64
+			if crd.Status.Attributed != nil {
+				slots = uint64(max(crd.Status.Attributed.Slots, 0)) //nolint:gosec // slot count is non-negative
+				rawMem = quantityValue(crd.Status.Attributed.Resources, memKey)
+				rawCores = quantityValue(crd.Status.Attributed.Resources, coresKey)
 			}
 
-			// RAM capacity in declared units. Fixed-ratio groups report in slots (1 unit = 1 instance).
-			var ramCapacity uint64
+			instancesCapacity := slots
+			var ramCapacity, coresCapacity uint64
 			if groupData.HasFixedRamCoreRatio() {
-				ramCapacity = instancesCapacity
-			} else if ramUnitBytes > 0 {
-				// Variable-ratio: prefer raw hardware bytes (not slot-quantized), which for
-				// CPU-bound groups avoids the smallest-flavor quantum severely undercounting memory.
-				// ExclusivelyRawCapacity sums effective memory over all eligible hosts (running, free,
-				// and reserved-but-empty alike, including fully occupied ones), so subtract only the
-				// failover slice to exclude it while keeping committed reserved capacity.
-				if raw := quantityValue(crd.Status.ExclusivelyRawCapacity, memKey); raw > 0 {
-					ramCapacity = uint64(max(raw-failoverMemBytes, 0)) / uint64(ramUnitBytes)
-				} else {
-					runningMemBytes := quantityValue(crd.Status.RunningResources, memKey)
-					freeMemBytes := quantityValue(crd.Status.ExclusivelyFreeCapacity, memKey)
-					ramCapacity = uint64(runningMemBytes+freeMemBytes+committedReservedMemBytes) / uint64(ramUnitBytes) //nolint:gosec
-				}
-			}
-
-			// Cores capacity. Fixed-ratio groups use installed empty-datacenter cores minus the
-			// failover carve-out, matching instances. Variable-ratio groups prefer raw hardware cores
-			// (ExclusivelyRawCapacity), consistent with the _ram raw path: raw already includes
-			// reserved-but-empty hosts, so only the failover slice is subtracted. Fall back to the
-			// running + free + committed sum when raw is unavailable.
-			failoverCores := quantityValue(crd.Status.ExclusivelyFailoverReservedCapacity, coresKey)
-			var coresCapacity uint64
-			if groupData.HasFixedRamCoreRatio() {
-				totalCores := quantityValue(crd.Status.TotalCapacity, coresKey)
-				coresCapacity = uint64(max(totalCores-failoverCores, 0))
-			} else if raw := quantityValue(crd.Status.ExclusivelyRawCapacity, coresKey); raw > 0 {
-				coresCapacity = uint64(max(raw-failoverCores, 0))
+				ramCapacity = slots
+				coresCapacity = slots * groupData.SmallestFlavor.VCPUs
 			} else {
-				runningCoresCount := quantityValue(crd.Status.RunningResources, coresKey)
-				freeCoresCount := quantityValue(crd.Status.ExclusivelyFreeCapacity, coresKey)
-				coresCapacity = uint64(runningCoresCount + freeCoresCount + committedReservedCores) //nolint:gosec
+				if ramUnitBytes > 0 {
+					ramCapacity = uint64(rawMem) / uint64(ramUnitBytes) //nolint:gosec // raw bytes non-negative
+				}
+				coresCapacity = uint64(rawCores) //nolint:gosec // raw cores non-negative
 			}
 
 			// Usage is intentionally None: Limes derives project usage from the separate
 			// Report-Usage endpoint, so a usage value here is unused and would only invite
 			// misinterpretation of reserved-vs-free capacity.
-			ramEntry := &liquid.AZResourceCapacityReport{Capacity: ramCapacity, Usage: None[uint64]()}
-			coresEntry := &liquid.AZResourceCapacityReport{Capacity: coresCapacity, Usage: None[uint64]()}
-			instancesEntry := &liquid.AZResourceCapacityReport{Capacity: instancesCapacity, Usage: None[uint64]()}
-
-			ramAZCapacity[az] = ramEntry
-			coresAZCapacity[az] = coresEntry
-			instancesAZCapacity[az] = instancesEntry
+			ramAZCapacity[az] = &liquid.AZResourceCapacityReport{Capacity: ramCapacity, Usage: None[uint64]()}
+			coresAZCapacity[az] = &liquid.AZResourceCapacityReport{Capacity: coresCapacity, Usage: None[uint64]()}
+			instancesAZCapacity[az] = &liquid.AZResourceCapacityReport{Capacity: instancesCapacity, Usage: None[uint64]()}
 		}
 
 		if resCfg.RAM.HasCapacity {
