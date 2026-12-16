@@ -22,7 +22,6 @@ type slotAnnotator struct {
 }
 
 // annotateSlot selects the best candidate and patches AnnotationCandidateAllocation.
-// ascending=true picks the smallest candidate covering targetMB; false the largest fitting within it.
 // A fresh patch debits committedMB and returns patched=true; an already-held annotation is a no-op
 // (patched=false, not debited). Patch errors are logged and swallowed.
 func (a slotAnnotator) annotateSlot(
@@ -62,8 +61,7 @@ func (a slotAnnotator) annotateSlot(
 
 // debitCandidate marks committedMB of memory (and committedCPU of CPU, when > 0) as allocated on
 // the candidate in place, reducing its RemainingMemoryMB/RemainingCPUCores for later selections
-// within the same pass. No-op when vmID is absent from candidates. Shared by slotAnnotator and
-// the improvement pass's phase 3.
+// within the same pass. No-op when vmID is absent from candidates.
 func debitCandidate(candidates map[string]PAYGCandidate, vmID string, committedMB uint64, committedCPU int64) {
 	c, ok := candidates[vmID]
 	if !ok {

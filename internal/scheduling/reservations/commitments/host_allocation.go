@@ -6,7 +6,6 @@ package commitments
 import (
 	"context"
 	"fmt"
-	"sort"
 
 	"github.com/cobaltcore-dev/cortex/api/v1alpha1"
 	knowledge "github.com/cobaltcore-dev/cortex/internal/knowledge/extractor/plugins/compute"
@@ -99,22 +98,7 @@ func runHostLocalAnnotationPass(
 // run categorizes the host's CR slots and fills them: partially-allocated slots first (closing
 // their remaining gap with the smallest fitting VM), then empty slots (largest fitting VM).
 func (p *hostAllocationPass) run(ctx context.Context, slots []v1alpha1.Reservation) (int, error) {
-	var partialSlots, emptySlots []v1alpha1.Reservation
-	for _, slot := range slots {
-		hasAlloc := slot.Status.CommittedResourceReservation != nil &&
-			len(slot.Status.CommittedResourceReservation.Allocation) > 0
-		if hasAlloc && slotGapMB(slot) > 0 {
-			partialSlots = append(partialSlots, slot)
-		} else if !hasAlloc {
-			emptySlots = append(emptySlots, slot)
-		}
-	}
-	sort.Slice(partialSlots, func(i, j int) bool {
-		return slotGapMB(partialSlots[i]) > slotGapMB(partialSlots[j])
-	})
-	sort.Slice(emptySlots, func(i, j int) bool {
-		return slotSpecMB(emptySlots[i]) > slotSpecMB(emptySlots[j])
-	})
+	partialSlots, emptySlots := categorizeAndSortSlots(slots)
 
 	annotated := 0
 	// Partial slots first: smallest fitting candidate.

@@ -32,16 +32,25 @@ func NewReservationControllerMonitor() ReservationControllerMonitor {
 // SetOversubscribed records the excess amount for a host+resource pair.
 // Zero clears the violation.
 func (m *ReservationControllerMonitor) SetOversubscribed(host, az, resource string, excessUnits float64) {
+	if m == nil {
+		return
+	}
 	m.oversubscribed.WithLabelValues(host, az, resource).Set(excessUnits)
 }
 
 // ClearHost resets all resource gauges for a host that is no longer over-subscribed.
 func (m *ReservationControllerMonitor) ClearHost(host, az string) {
+	if m == nil {
+		return
+	}
 	m.oversubscribed.DeletePartialMatch(prometheus.Labels{"host": host, "az": az})
 }
 
 // IncSlotsEvicted increments the counter for slots evicted in the given AZ.
 func (m *ReservationControllerMonitor) IncSlotsEvicted(az string) {
+	if m == nil {
+		return
+	}
 	m.slotsEvicted.WithLabelValues(az).Inc()
 }
 

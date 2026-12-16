@@ -89,7 +89,7 @@ func (r *HostReservationController) Reconcile(ctx context.Context, req ctrl.Requ
 
 	// Oversubscription detection and eviction is rate-limited: eviction is disruptive, so we
 	// bound how often a host can be acted on and give each eviction time to propagate before
-	// re-evaluating. The annotation pass above intentionally bypasses this.
+	// re-evaluating.
 	if limited, remaining := r.isRateLimited(host, minCheckInterval); limited {
 		logger.V(1).Info("oversubscription check rate limited", "remaining", remaining)
 		return ctrl.Result{RequeueAfter: remaining}, nil

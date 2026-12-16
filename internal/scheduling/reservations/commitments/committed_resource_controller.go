@@ -331,8 +331,7 @@ func (r *CommittedResourceController) reconcileCommitted(ctx context.Context, lo
 		)
 		return ctrl.Result{RequeueAfter: 1 * time.Second}, nil
 	}
-	// run allocation improvement pass on the confirmed CR's slot set.
-	// A zero interval disables the pass; it also requires a configured VMSource.
+	// run allocation improvement pass on the confirmed CR's slot set (zero interval disables it).
 	if interval := r.Conf.AllocationImprovementInterval.Duration; interval > 0 && r.VMSource != nil {
 		if latest.Status.LastAllocationImprovementAt != nil {
 			if elapsed := time.Since(latest.Status.LastAllocationImprovementAt.Time); elapsed < interval {

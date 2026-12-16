@@ -100,29 +100,7 @@ func improveSlotAllocations(
 	}
 
 	// Categorize slots into buckets; each phase iterates its own pre-sorted list.
-	var partialSlots, emptySlots []v1alpha1.Reservation
-	for _, slot := range slotList.Items {
-		if slot.Status.Host == "" {
-			continue
-		}
-		hasAlloc := slot.Status.CommittedResourceReservation != nil &&
-			len(slot.Status.CommittedResourceReservation.Allocation) > 0
-		if hasAlloc && slotGapMB(slot) > 0 {
-			partialSlots = append(partialSlots, slot)
-		} else if !hasAlloc {
-			emptySlots = append(emptySlots, slot)
-		}
-	}
-	partialGaps := make([]uint64, len(partialSlots))
-	for i, s := range partialSlots {
-		partialGaps[i] = slotGapMB(s)
-	}
-	sort.Slice(partialSlots, func(i, j int) bool { return partialGaps[i] > partialGaps[j] })
-	emptySpecs := make([]uint64, len(emptySlots))
-	for i, s := range emptySlots {
-		emptySpecs[i] = slotSpecMB(s)
-	}
-	sort.Slice(emptySlots, func(i, j int) bool { return emptySpecs[i] > emptySpecs[j] })
+	partialSlots, emptySlots := categorizeAndSortSlots(slotList.Items)
 
 	p := &slotImprovementPass{
 		cr:                              cr,
@@ -368,6 +346,26 @@ func selectLocalCandidate(hvCandidates map[string]PAYGCandidate, targetMB uint64
 		committedMB = targetMB
 	}
 	return &chosen, committedMB
+}
+
+// categorizeAndSortSlots splits placed slots into partially-allocated (gap desc) and empty
+// (spec desc) buckets; slots without a Status.Host are skipped.
+func categorizeAndSortSlots(slots []v1alpha1.Reservation) (partial, empty []v1alpha1.Reservation) {
+	for _, slot := range slots {
+		if slot.Status.Host == "" {
+			continue
+		}
+		hasAlloc := slot.Status.CommittedResourceReservation != nil &&
+			len(slot.Status.CommittedResourceReservation.Allocation) > 0
+		if hasAlloc && slotGapMB(slot) > 0 {
+			partial = append(partial, slot)
+		} else if !hasAlloc {
+			empty = append(empty, slot)
+		}
+	}
+	sort.Slice(partial, func(i, j int) bool { return slotGapMB(partial[i]) > slotGapMB(partial[j]) })
+	sort.Slice(empty, func(i, j int) bool { return slotSpecMB(empty[i]) > slotSpecMB(empty[j]) })
+	return partial, empty
 }
 
 // slotSpecMB returns the slot's spec memory in MiB.
