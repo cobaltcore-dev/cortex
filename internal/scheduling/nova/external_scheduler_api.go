@@ -314,29 +314,35 @@ func (httpAPI *httpAPI) recommend(ctx context.Context, request api.ExternalSched
 // placement on the cortex-owned resources, both under the scheduler lock so
 // that subsequent placements observe it.
 func (httpAPI *httpAPI) placeKVM(ctx context.Context, request api.ExternalSchedulerRequest, schedReq compute.PlacementRequest, forced bool) (compute.PlacementResult, error) {
-	// Settle the VM's region/AZ up front and write them onto the request, so the
-	// AZ filter and VM creation share one decided location instead of inferring
-	// it from the winning host. A forced destination is already decided, so the
-	// VM is located wherever its hypervisor is. Non-fatal: on failure we proceed
-	// with the request's original location (mandatory VM creation still fails
-	// later if it needs one).
 	if forced {
 		result := forcedResult(ctx, request)
-		if result.TargetHost != nil {
-			if err := httpAPI.azResolver.ResolveHost(ctx, &schedReq, *result.TargetHost); err != nil {
-				ctrl.LoggerFrom(ctx).Error(err, "failed to resolve region/availability zone, continuing with request as-is")
-			}
-		}
+		httpAPI.resolveLocation(ctx, &schedReq, result.TargetHost)
 		return result, httpAPI.scheduler.Locked(ctx, func(ctx context.Context) error {
 			return httpAPI.recordPlacement(ctx, request, schedReq, result, nil)
 		})
 	}
-	if err := httpAPI.azResolver.Resolve(ctx, &schedReq); err != nil {
-		ctrl.LoggerFrom(ctx).Error(err, "failed to resolve region/availability zone, continuing with request as-is")
-	}
+	httpAPI.resolveLocation(ctx, &schedReq, nil)
 	return httpAPI.scheduler.Run(ctx, schedReq, nil, func(ctx context.Context, schedReq compute.PlacementRequest, result compute.PlacementResult, runErr error) error {
 		return httpAPI.recordPlacement(ctx, request, schedReq, result, runErr)
 	})
+}
+
+// resolveLocation settles the VM's region/AZ up front and writes them onto the
+// request, so the AZ filter and VM creation share one decided location instead
+// of inferring it from the winning host. A forced host is already decided, so
+// the VM is located wherever its hypervisor is. Non-fatal: on failure we proceed
+// with the request's original location (mandatory VM creation still fails
+// later if it needs one).
+func (httpAPI *httpAPI) resolveLocation(ctx context.Context, schedReq *compute.PlacementRequest, forcedHost *string) {
+	var err error
+	if forcedHost != nil {
+		err = httpAPI.azResolver.ResolveHost(ctx, schedReq, *forcedHost)
+	} else {
+		err = httpAPI.azResolver.Resolve(ctx, schedReq)
+	}
+	if err != nil {
+		ctrl.LoggerFrom(ctx).Error(err, "failed to resolve region/availability zone, continuing with request as-is")
+	}
 }
 
 // forcedResult builds the placement result for a forced destination, which
@@ -353,13 +359,9 @@ func forcedResult(ctx context.Context, request api.ExternalSchedulerRequest) com
 
 // recordPlacement maintains the cortex-owned resources of a KVM placement: the
 // VM resource, committed-resource slots and failover host reservations. It must
-// run under the scheduler lock. runErr is the pipeline run error, which is
-// returned as-is for now; it is passed in so failed placements can be recorded
-// on the VM resource as well.
+// run under the scheduler lock. A failed pipeline run (runErr) is recorded on
+// the VM resource only and then returned as-is.
 func (httpAPI *httpAPI) recordPlacement(ctx context.Context, request api.ExternalSchedulerRequest, schedReq compute.PlacementRequest, result compute.PlacementResult, runErr error) error {
-	if runErr != nil {
-		return runErr
-	}
 	log := ctrl.LoggerFrom(ctx)
 	// VM-resource creation.
 	switch {
@@ -368,13 +370,16 @@ func (httpAPI *httpAPI) recordPlacement(ctx context.Context, request api.Externa
 	case !httpAPI.featureGates.VirtualMachineCreation:
 		log.V(1).Info("skipping virtual machine creation, feature gate disabled", "instanceUUID", request.Spec.Data.InstanceUUID)
 	default:
-		if err := httpAPI.vmHandler.Upsert(ctx, result, request, schedReq, schedReq.Intent); err != nil {
+		if err := httpAPI.vmHandler.Upsert(ctx, result, request, schedReq, schedReq.Intent, runErr); err != nil {
 			if httpAPI.featureGates.VirtualMachineCreationMandatory {
-				return fmt.Errorf("failed to upsert virtual machine resource: %w", err)
+				return errors.Join(runErr, fmt.Errorf("failed to upsert virtual machine resource: %w", err))
 			}
-			// Non-fatal: the placement decision itself succeeded.
+			// Non-fatal: the virtual machine resource is best effort.
 			log.Error(err, "failed to upsert virtual machine resource", "instanceUUID", request.Spec.Data.InstanceUUID)
 		}
+	}
+	if runErr != nil {
+		return runErr
 	}
 	// Committed-resource tracking.
 	if httpAPI.featureGates.CommittedResourceTracking && !request.Options.SkipCommittedResourceTracking {

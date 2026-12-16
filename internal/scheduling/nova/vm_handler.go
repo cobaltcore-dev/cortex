@@ -33,29 +33,30 @@ type VirtualMachineHandler struct {
 }
 
 // Upsert creates or patches the VirtualMachine resource described by the
-// scheduling result and request. Region and AZ are read from schedReq (resolved
-// up front); they are immutable on the CRD and only written on create. Mutable
-// fields (cortex spec, labels) are patched on updates. A human-readable
-// explanation of the result and the intent are recorded on the VM's cortex spec.
-// Conditions are owned by the vm-operator and never written here.
-func (h *VirtualMachineHandler) Upsert(ctx context.Context, result compute.PlacementResult, request api.ExternalSchedulerRequest, schedReq compute.PlacementRequest, intent v1alpha1.SchedulingIntent) error {
+// scheduling result and request, also for failed schedulings (runErr set or no
+// target host found), which are recorded in the cortex spec's SchedulingError.
+// Region and AZ are read from schedReq (resolved up front); they are immutable
+// on the CRD and only written on create. On updates, a successful scheduling
+// patches the mutable fields (labels, resources, nova and cortex spec), while a
+// failed scheduling only patches the cortex spec. A human-readable explanation
+// of the result and the intent are recorded on the VM's cortex spec. Conditions
+// are owned by the vm-operator and never written here.
+func (h *VirtualMachineHandler) Upsert(ctx context.Context, result compute.PlacementResult, request api.ExternalSchedulerRequest, schedReq compute.PlacementRequest, intent v1alpha1.SchedulingIntent, runErr error) error {
 	log := ctrl.LoggerFrom(ctx)
 
-	if result.TargetHost == nil {
-		log.V(1).Info("skipping virtual machine upsert, no target host in result")
-		return nil
+	var schedulingError string
+	switch {
+	case runErr != nil:
+		schedulingError = runErr.Error()
+	case result.TargetHost == nil:
+		schedulingError = "no valid host found"
 	}
 
 	region, az := schedReq.Region, schedReq.AvailabilityZone
-	if region == "" || az == "" {
-		return fmt.Errorf("missing region or availability zone for virtual machine %q: region=%q az=%q", request.Spec.Data.InstanceUUID, region, az)
-	}
 
 	// The explanation is a VM-creation concern, so it is generated here from the
 	// pipeline result and recorded on the VM's cortex spec.
-	explanation := lib.GenerateExplanation(&result, nil)
-
-	targetHost := *result.TargetHost
+	explanation := lib.GenerateExplanation(&result, runErr)
 
 	// Start building up the virtual machine resource with metadata.
 	vm := &vmv1alpha1.VirtualMachine{}
@@ -126,8 +127,7 @@ func (h *VirtualMachineHandler) Upsert(ctx context.Context, result compute.Place
 
 	// Write the cortex spec (our scheduling result). The intent was resolved by
 	// the API layer (with a graceful fallback to CreateIntent for initial
-	// placements) and passed in. We only reach this point with a target host, so
-	// scheduling succeeded and SchedulingError stays empty.
+	// placements) and passed in.
 	vm.Spec.Cortex = &vmv1alpha1.CortexSpec{}
 	for _, host := range result.OrderedHosts {
 		vm.Spec.Cortex.SchedulingCandidates = append(vm.Spec.Cortex.SchedulingCandidates, vmv1alpha1.HostRef{
@@ -138,6 +138,7 @@ func (h *VirtualMachineHandler) Upsert(ctx context.Context, result compute.Place
 	}
 	vm.Spec.Cortex.SchedulingExplanation = explanation
 	vm.Spec.Cortex.SchedulingIntent = string(intent)
+	vm.Spec.Cortex.SchedulingError = schedulingError
 
 	// If the vm resource doesn't exist yet, create it.
 	vmInCluster := &vmv1alpha1.VirtualMachine{}
@@ -146,6 +147,9 @@ func (h *VirtualMachineHandler) Upsert(ctx context.Context, result compute.Place
 		Name:      vm.Name,
 	}, vmInCluster)
 	if err != nil && apierrors.IsNotFound(err) {
+		if region == "" || az == "" {
+			return fmt.Errorf("missing region or availability zone for virtual machine %q: region=%q az=%q", request.Spec.Data.InstanceUUID, region, az)
+		}
 		// First time we see this VM: this intent is its first transition. We
 		// cannot report a scheduled generation yet (nothing is persisted), so we
 		// leave ScheduledGeneration unset. Conditions are owned by the vm-operator
@@ -154,7 +158,7 @@ func (h *VirtualMachineHandler) Upsert(ctx context.Context, result compute.Place
 		if err := h.Create(ctx, vm); err != nil {
 			return fmt.Errorf("failed to create VM: %w", err)
 		}
-		log.Info("created virtual machine resource", "instanceUUID", vm.Name, "targetHost", targetHost, "intent", intent)
+		log.Info("created virtual machine resource", "instanceUUID", vm.Name, "candidates", result.OrderedHosts, "schedulingError", schedulingError, "intent", intent)
 		return nil
 	} else if err != nil {
 		return fmt.Errorf("error talking to apiserver: %w", err)
@@ -168,30 +172,33 @@ func (h *VirtualMachineHandler) Upsert(ctx context.Context, result compute.Place
 	// existing list with the new list from the object. For the remaining spec
 	// fields, we follow the same approach as for labels: preserve existing
 	// entries that are not present in the new object, and only store/override
-	// the entries that are present in the new object.
-	if vmInCluster.Labels == nil {
-		vmInCluster.Labels = map[string]string{}
+	// the entries that are present in the new object. A failed scheduling only
+	// updates the cortex spec and leaves the rest of the resource untouched.
+	if schedulingError == "" {
+		if vmInCluster.Labels == nil {
+			vmInCluster.Labels = map[string]string{}
+		}
+		maps.Copy(vmInCluster.Labels, vm.Labels)
+		// Region and AZ are immutable and are only ever written on create, so we
+		// leave vmInCluster.Spec.Region and vmInCluster.Spec.AZ untouched.
+		vmInCluster.Spec.HypervisorType = vm.Spec.HypervisorType
+		if vmInCluster.Spec.Resources == nil {
+			vmInCluster.Spec.Resources = map[vmv1alpha1.ResourceName]resource.Quantity{}
+		}
+		maps.Copy(vmInCluster.Spec.Resources, vm.Spec.Resources)
+		// Nova does not expose the project's domain; it is populated out of band
+		// (via keystone) and must not be clobbered by a scheduling write.
+		domain := vmInCluster.Spec.Nova.Ownership.Domain
+		vmInCluster.Spec.Nova = vm.Spec.Nova
+		vmInCluster.Spec.Nova.Ownership.Domain = domain
 	}
-	maps.Copy(vmInCluster.Labels, vm.Labels)
-	// Region and AZ are immutable and are only ever written on create, so we
-	// leave vmInCluster.Spec.Region and vmInCluster.Spec.AZ untouched.
-	vmInCluster.Spec.HypervisorType = vm.Spec.HypervisorType
-	if vmInCluster.Spec.Resources == nil {
-		vmInCluster.Spec.Resources = map[vmv1alpha1.ResourceName]resource.Quantity{}
-	}
-	maps.Copy(vmInCluster.Spec.Resources, vm.Spec.Resources)
-	// Nova does not expose the project's domain; it is populated out of band
-	// (via keystone) and must not be clobbered by a scheduling write.
-	domain := vmInCluster.Spec.Nova.Ownership.Domain
-	vmInCluster.Spec.Nova = vm.Spec.Nova
-	vmInCluster.Spec.Nova.Ownership.Domain = domain
 	if vmInCluster.Spec.Cortex == nil {
 		vmInCluster.Spec.Cortex = &vmv1alpha1.CortexSpec{}
 	}
 	vmInCluster.Spec.Cortex.SchedulingCandidates = vm.Spec.Cortex.SchedulingCandidates
 	vmInCluster.Spec.Cortex.SchedulingExplanation = vm.Spec.Cortex.SchedulingExplanation
-	// This scheduling succeeded, so clear any error left from a previous attempt.
-	vmInCluster.Spec.Cortex.SchedulingError = ""
+	// A successful scheduling clears any error left from a previous attempt.
+	vmInCluster.Spec.Cortex.SchedulingError = vm.Spec.Cortex.SchedulingError
 	// SchedulingTime marks a change of intent; only bump it when the intent
 	// actually transitioned, otherwise carry the existing timestamp forward.
 	if vmInCluster.Spec.Cortex.SchedulingIntent != vm.Spec.Cortex.SchedulingIntent {
@@ -203,6 +210,6 @@ func (h *VirtualMachineHandler) Upsert(ctx context.Context, result compute.Place
 	if err := h.Update(ctx, vmInCluster); err != nil {
 		return fmt.Errorf("failed to update VM: %w", err)
 	}
-	log.Info("updated virtual machine resource", "instanceUUID", vm.Name, "targetHost", targetHost, "intent", intent)
+	log.Info("updated virtual machine resource", "instanceUUID", vm.Name, "candidates", result.OrderedHosts, "schedulingError", schedulingError, "intent", intent)
 	return nil
 }

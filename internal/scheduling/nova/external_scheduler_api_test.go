@@ -1049,6 +1049,42 @@ func TestNovaExternalScheduler_ResolvesAZForInitialPlacement(t *testing.T) {
 	}
 }
 
+// TestNovaExternalScheduler_FailedPipelineRecordsVM verifies that a failed KVM
+// pipeline run still records the scheduling error on the VM resource, while the
+// request itself fails.
+func TestNovaExternalScheduler_FailedPipelineRecordsVM(t *testing.T) {
+	fakeClient := fake.NewClientBuilder().WithScheme(vmTestScheme(t)).Build()
+	api := &httpAPI{
+		monitor: scheduling.NewSchedulerMonitor(),
+		scheduler: &mockRunner{runFunc: func(context.Context, compute.PlacementRequest) (compute.PlacementResult, error) {
+			return compute.PlacementResult{}, errors.New("boom")
+		}},
+		vmHandler:    &VirtualMachineHandler{Client: fakeClient},
+		azResolver:   &stubAZResolver{region: "region-9", az: "az-9"},
+		featureGates: FeatureGates{VirtualMachineCreation: true},
+	}
+	reqData := novaapi.ExternalSchedulerRequest{}
+	reqData.Spec.Data.InstanceUUID = "vm-failed-1"
+	reqData.Spec.Data.Flavor.Data.ExtraSpecs = map[string]string{"capabilities:hypervisor_type": "QEMU"}
+	body, err := json.Marshal(reqData)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	w := httptest.NewRecorder()
+	api.NovaExternalScheduler(w, httptest.NewRequest(http.MethodPost, "/scheduler/nova/external", bytes.NewReader(body)))
+
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500 (body: %s)", w.Code, w.Body.String())
+	}
+	vm := &vmopv1alpha1.VirtualMachine{}
+	if err := fakeClient.Get(context.Background(), client.ObjectKey{Name: "vm-failed-1"}, vm); err != nil {
+		t.Fatalf("get created vm: %v", err)
+	}
+	if vm.Spec.Cortex.SchedulingError != "boom" || vm.Spec.AZ != "az-9" {
+		t.Errorf("schedulingError/az = %q/%q, want boom/az-9", vm.Spec.Cortex.SchedulingError, vm.Spec.AZ)
+	}
+}
+
 // TestNovaExternalScheduler_KVMVersusVMware verifies that only KVM placements
 // touch resources (VM resource, committed resources), always under the
 // scheduler lock, also for forced destinations that skip the pipeline. VMware
