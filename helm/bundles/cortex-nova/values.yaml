@@ -293,6 +293,7 @@ cortex-scheduling-controllers:
       # Reactive host-local allocation pass: when a VM arrives on (or leaves) a host, annotate the
       # best-fit matching CR reservation on that host (with that VM)
       enableHostLocalAllocation: true
+      hostLocalAllocationMinReconcileInterval: 10s
       # URL of the nova external scheduler API for placement decisions
       schedulerURL: "http://localhost:8080/scheduler/nova/external"
       # Keystone credentials used to resolve domain IDs to domain names for the

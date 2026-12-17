@@ -22,8 +22,9 @@ type slotAnnotator struct {
 }
 
 // annotateSlot selects the best candidate and patches AnnotationCandidateAllocation.
-// A fresh patch debits committedMB and returns patched=true; an already-held annotation is a no-op
-// (patched=false, not debited). Patch errors are logged and swallowed.
+// A fresh patch debits committedMB and returns patched=true; an already-held annotation also
+// returns patched=true and debits (so the slot is not treated as stranded). Patch errors are
+// logged and swallowed.
 func (a slotAnnotator) annotateSlot(
 	ctx context.Context,
 	slot *v1alpha1.Reservation,
@@ -40,7 +41,8 @@ func (a slotAnnotator) annotateSlot(
 	if slot.Annotations[v1alpha1.AnnotationCandidateAllocation] == chosen.VMID {
 		a.logger.V(1).Info("slot annotation already holds candidate, skipping patch",
 			"slot", slot.Name, "vm", chosen.VMID)
-		return committedMB, false
+		debitCandidate(hvCandidates, chosen.VMID, committedMB, 0)
+		return committedMB, true
 	}
 
 	old := slot.DeepCopy()

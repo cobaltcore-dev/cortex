@@ -76,10 +76,6 @@ spec:
       name: CR alloc resources
       priority: 1
       type: string
-    - jsonPath: .status.failoverReservation.allocations
-      name: HA Allocations
-      priority: 1
-      type: string
     - jsonPath: .metadata.annotations['reservations\.cortex\.cloud/candidate-allocation']
       name: CR CandidateVM
       priority: 1

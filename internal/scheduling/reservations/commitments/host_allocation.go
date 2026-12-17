@@ -40,7 +40,8 @@ type hostAllocationPass struct {
 }
 
 // runHostLocalAnnotationPass runs the allocation improvement logic scoped to a single host.
-// Returns the number of slots freshly annotated this pass.
+// Returns the number of slots freshly annotated this pass, whether any slots were skipped due
+// to the per-project limit, and any error.
 func runHostLocalAnnotationPass(
 	ctx context.Context,
 	k8sClient client.Client,
@@ -49,11 +50,11 @@ func runHostLocalAnnotationPass(
 	hv *hv1.Hypervisor,
 	slots []v1alpha1.Reservation,
 	logger logr.Logger,
-) (int, error) {
+) (annotated int, skipped bool, err error) {
 
 	az := hv.Labels["topology.kubernetes.io/zone"]
 	if az == "" {
-		return 0, nil
+		return 0, false, nil
 	}
 
 	// Filter to placed CR slots on this host only.
@@ -67,16 +68,16 @@ func runHostLocalAnnotationPass(
 		crSlots = append(crSlots, s)
 	}
 	if len(crSlots) == 0 {
-		return 0, nil
+		return 0, false, nil
 	}
 
 	allocatedResources, err := buildAllocatedResourcesMap(ctx, k8sClient, az)
 	if err != nil {
-		return 0, fmt.Errorf("runHostLocalAnnotationPass: build allocated resources: %w", err)
+		return 0, false, fmt.Errorf("runHostLocalAnnotationPass: build allocated resources: %w", err)
 	}
 	flavorGroups, err := knowledge.GetAllFlavorGroups(ctx, k8sClient, nil)
 	if err != nil {
-		return 0, fmt.Errorf("runHostLocalAnnotationPass: flavor knowledge not ready: %w", err)
+		return 0, false, fmt.Errorf("runHostLocalAnnotationPass: flavor knowledge not ready: %w", err)
 	}
 
 	p := &hostAllocationPass{
@@ -97,31 +98,45 @@ func runHostLocalAnnotationPass(
 
 // run categorizes the host's CR slots and fills them: partially-allocated slots first (closing
 // their remaining gap with the smallest fitting VM), then empty slots (largest fitting VM).
-func (p *hostAllocationPass) run(ctx context.Context, slots []v1alpha1.Reservation) (int, error) {
+// At most one slot per project is annotated per call; any additional slots for the same project
+// are skipped and the second return value is true so the caller can requeue.
+func (p *hostAllocationPass) run(ctx context.Context, slots []v1alpha1.Reservation) (annotated int, skipped bool, err error) {
 	partialSlots, emptySlots := categorizeAndSortSlots(slots)
 
-	annotated := 0
+	annotatedPerProject := map[string]int{}
 	// Partial slots first: smallest fitting candidate.
 	for i := range partialSlots {
-		patched, err := p.fillSlot(ctx, &partialSlots[i], true)
-		if err != nil {
-			return annotated, err
+		projectID := partialSlots[i].Spec.CommittedResourceReservation.ProjectID
+		if annotatedPerProject[projectID] >= 1 {
+			skipped = true
+			continue
+		}
+		patched, fillErr := p.fillSlot(ctx, &partialSlots[i], true)
+		if fillErr != nil {
+			return annotated, skipped, fillErr
 		}
 		if patched {
 			annotated++
+			annotatedPerProject[projectID]++
 		}
 	}
 	// Then empty slots: largest fitting candidate.
 	for i := range emptySlots {
-		patched, err := p.fillSlot(ctx, &emptySlots[i], false)
-		if err != nil {
-			return annotated, err
+		projectID := emptySlots[i].Spec.CommittedResourceReservation.ProjectID
+		if annotatedPerProject[projectID] >= 1 {
+			skipped = true
+			continue
+		}
+		patched, fillErr := p.fillSlot(ctx, &emptySlots[i], false)
+		if fillErr != nil {
+			return annotated, skipped, fillErr
 		}
 		if patched {
 			annotated++
+			annotatedPerProject[projectID]++
 		}
 	}
-	return annotated, nil
+	return annotated, skipped, nil
 }
 
 // candidatesForSlot returns the host-local PAYG candidate map for the slot's project and resource

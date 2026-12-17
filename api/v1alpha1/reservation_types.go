@@ -445,7 +445,6 @@ type ReservationStatus struct {
 // +kubebuilder:printcolumn:name="AcknowledgedAt",type="date",JSONPath=".status.failoverReservation.acknowledgedAt",priority=1
 // +kubebuilder:printcolumn:name="CR alloc VMs",type="string",JSONPath=".status.committedResourceReservation.allocation.*.objectRef.name",priority=1
 // +kubebuilder:printcolumn:name="CR alloc resources",type="string",JSONPath=".status.committedResourceReservation.allocation.*.resources",priority=1
-// +kubebuilder:printcolumn:name="HA Allocations",type="string",JSONPath=".status.failoverReservation.allocations",priority=1
 // +kubebuilder:printcolumn:name="CR CandidateVM",type="string",JSONPath=".metadata.annotations['reservations\\.cortex\\.cloud/candidate-allocation']",priority=1
 
 // Reservation is the Schema for the reservations API

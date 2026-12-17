@@ -47,7 +47,7 @@ func (r *UsageReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
-	log := ctrl.LoggerFrom(ctx).WithValues("committedResource", req.Name)
+	log := ctrl.LoggerFrom(ctx)
 
 	// Only active commitments have assigned VMs. Clear stale usage status if present.
 	if !cr.IsActive() {
@@ -184,7 +184,7 @@ func (r *UsageReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl
 	}
 	r.Monitor.assignedInstances.WithLabelValues(cr.Spec.ProjectID).Set(float64(totalAssigned))
 
-	logger.Info("usage reconcile complete",
+	logger.V(1).Info("usage reconcile complete",
 		"commitments", written,
 		"vms", len(vms),
 		"assignedInstances", totalAssigned,

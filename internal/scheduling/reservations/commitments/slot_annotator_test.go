@@ -48,14 +48,14 @@ func TestSlotAnnotator_AnnotateSlot(t *testing.T) {
 			wantRemaining:  map[string]uint64{"vm-a": 0},
 		},
 		{
-			name:           "slot already holds chosen candidate is a no-op",
+			name:           "slot already holds chosen candidate — debits and returns patched=true",
 			slot:           withAnnotation(crHostSlot("empty", 8192, 0, ""), "vm-a"),
 			cands:          candidateMap(PAYGCandidate{VMID: "vm-a", HVName: testHost, MemoryMB: 8192}),
 			targetMB:       8192,
 			ascending:      false,
-			wantPatched:    false,
+			wantPatched:    true,
 			wantAnnotation: "vm-a",
-			wantRemaining:  map[string]uint64{"vm-a": 8192},
+			wantRemaining:  map[string]uint64{"vm-a": 0},
 		},
 		{
 			name:           "empty candidate map writes nothing",

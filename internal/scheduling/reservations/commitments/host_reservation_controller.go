@@ -38,7 +38,7 @@ type HostReservationController struct {
 	Monitor  *ReservationControllerMonitor
 	VMSource reservations.VMSource // optional; when non-nil, enables the host-local allocation pass
 
-	// mu guards the firstSeen/lastCheck maps only — hosts may reconcile in parallel and share these maps
+	// mu guards the firstSeen/lastCheck maps — hosts may reconcile in parallel and share these maps
 	// firstSeen tracks when a violation was first detected per host (grace period before eviction)
 	// lastCheck tracks when a host's oversubscription check last ran (eviction rate limit)
 	// Intentionally in memory rather than persisted to an HV annotation.
@@ -54,9 +54,15 @@ func (r *HostReservationController) Reconcile(ctx context.Context, req ctrl.Requ
 	if gracePeriod == 0 {
 		gracePeriod = 2 * time.Minute
 	}
-	minCheckInterval := r.Conf.OversubscriptionMinCheckInterval.Duration
-	if minCheckInterval == 0 {
-		minCheckInterval = 30 * time.Second
+	minReconcileInterval := r.Conf.HostLocalAllocationMinReconcileInterval.Duration
+
+	// Rate-limit the reconcile, to compensate too frequent triggers for the same host
+	if minReconcileInterval > 0 {
+		limited, remaining := r.isRateLimited(host, minReconcileInterval)
+		if limited {
+			return ctrl.Result{RequeueAfter: remaining}, nil
+		}
+		r.recordCheck(host)
 	}
 
 	var hv hv1.Hypervisor
@@ -64,37 +70,35 @@ func (r *HostReservationController) Reconcile(ctx context.Context, req ctrl.Requ
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
+	readyCond := meta.FindStatusCondition(hv.Status.Conditions, hv1.ConditionTypeReady)
+	if readyCond == nil || readyCond.Status != metav1.ConditionTrue {
+		logger.V(1).Info("hypervisor not ready, skipping")
+		return ctrl.Result{}, nil
+	}
+
 	var allReservations v1alpha1.ReservationList
 	if err := r.List(ctx, &allReservations, client.MatchingFields{reservations.IdxReservationByHost: host}); err != nil {
 		return ctrl.Result{}, fmt.Errorf("list reservations for host %s: %w", host, err)
 	}
 
-	// The host-local allocation pass runs on every trigger: a VM arriving on the host must be
-	// attributed to a matching CR slot within this reconcile cycle, so it is not rate-limited.
 	if r.Conf.EnableHostLocalAllocation && r.VMSource != nil {
-		annotated, err := runHostLocalAnnotationPass(ctx, r.Client, r.VMSource, host, &hv, allReservations.Items, logger)
+		annotated, skipped, err := runHostLocalAnnotationPass(ctx, r.Client, r.VMSource, host, &hv, allReservations.Items, logger)
 		switch {
 		case err != nil:
 			logger.Error(err, "host-local allocation pass failed")
 		case annotated > 0:
-			logger.Info("host-local allocation pass complete", "annotated", annotated)
+			logger.Info("host-local allocation pass complete", "annotated", annotated, "skipped", skipped)
 		default:
-			logger.V(1).Info("host-local allocation pass complete", "annotated", annotated)
+			logger.V(1).Info("host-local allocation pass complete", "annotated", annotated, "skipped", skipped)
+		}
+		if annotated > 0 && skipped {
+			return ctrl.Result{RequeueAfter: minReconcileInterval}, nil
 		}
 	}
 
 	if !r.Conf.EnableOversubscriptionCheck {
 		return ctrl.Result{}, nil
 	}
-
-	// Oversubscription detection and eviction is rate-limited: eviction is disruptive, so we
-	// bound how often a host can be acted on and give each eviction time to propagate before
-	// re-evaluating.
-	if limited, remaining := r.isRateLimited(host, minCheckInterval); limited {
-		logger.V(1).Info("oversubscription check rate limited", "remaining", remaining)
-		return ctrl.Result{RequeueAfter: remaining}, nil
-	}
-	r.recordCheck(host)
 
 	requeue, err := r.checkOversubscription(ctx, host, allReservations.Items, hv, gracePeriod)
 	if err != nil {
@@ -119,12 +123,6 @@ func (r *HostReservationController) checkOversubscription(
 	logger := LoggerFromContext(ctx).WithValues("component", "host-reservation", "host", host)
 	az := hv.Labels["topology.kubernetes.io/zone"]
 
-	readyCond := meta.FindStatusCondition(hv.Status.Conditions, hv1.ConditionTypeReady)
-	if readyCond == nil || readyCond.Status != metav1.ConditionTrue {
-		logger.V(1).Info("hypervisor not ready, skipping oversubscription check")
-		return 0, nil
-	}
-
 	violations := computeViolations(allReservations, hv)
 	if violations == nil {
 		logger.V(1).Info("no capacity data for host, skipping oversubscription check")
@@ -143,7 +141,7 @@ func (r *HostReservationController) checkOversubscription(
 
 	firstSeen, isNew := r.getOrSetFirstSeen(host)
 	if isNew {
-		logger.V(1).Info("oversubscription first detected, grace period starting",
+		logger.Info("oversubscription first detected, grace period starting",
 			"gracePeriod", gracePeriod, "violations", violations)
 	}
 	if elapsed := time.Since(firstSeen); elapsed < gracePeriod {

@@ -65,13 +65,8 @@ type ReservationControllerConfig struct {
 	// RequeueIntervalRetry is the back-off interval when knowledge is unavailable.
 	RequeueIntervalRetry metav1.Duration `json:"requeueIntervalRetry"`
 	// OversubscriptionGracePeriod is how long to wait after detecting host over-subscription
-	// before evicting slots. Gives other controllers (e.g. failover) time to self-heal.
+	// before evicting slots. Give other reconcilers (eg. reservation) time to update CRDs for consistent state of a host.
 	OversubscriptionGracePeriod metav1.Duration `json:"oversubscriptionGracePeriod,omitempty"`
-	// OversubscriptionMinCheckInterval is the minimum time between consecutive over-subscription
-	// checks for the same host. Independent of RequeueIntervalActive so it can be tuned
-	// to a value shorter than the grace period without affecting normal reconcile cadence.
-	// Defaults to 30s.
-	OversubscriptionMinCheckInterval metav1.Duration `json:"oversubscriptionMinCheckInterval,omitempty"`
 	// EnableOversubscriptionCheck enables the oversubscription detection path of the host, considering
 	// VMs and reservations.
 	EnableOversubscriptionCheck bool `json:"enableOversubscriptionCheck,omitempty"`
@@ -82,6 +77,9 @@ type ReservationControllerConfig struct {
 	// reconciler: when a VM arrives on (or leaves) a host, check all the matching reservations on
 	// the host for possible allocation improvements, and annotate slots with VMs.
 	EnableHostLocalAllocation bool `json:"enableHostLocalAllocation,omitempty"`
+	// HostLocalAllocationMinReconcileInterval is the minimum time between host-local annotation passes
+	// for the same host. Zero disables throttling.
+	HostLocalAllocationMinReconcileInterval metav1.Duration `json:"hostLocalAllocationMinReconcileInterval,omitempty"`
 	// PipelineDefault is the fallback pipeline when no FlavorGroupPipelines entry matches.
 	PipelineDefault string `json:"pipelineDefault"`
 	// FlavorGroupPipelines maps flavor group IDs to pipeline names; "*" acts as catch-all.

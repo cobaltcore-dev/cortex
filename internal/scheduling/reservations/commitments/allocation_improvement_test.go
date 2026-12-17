@@ -506,9 +506,9 @@ func TestRunPhase1FillPartially(t *testing.T) {
 			},
 		},
 		{
-			name: "annotation already holds candidate — no-op patch skipped",
-			// slot-1 has the annotation already set to vm-a; selecting vm-a again must not
-			// count as progress (no updatedSlots entry, no fake-client write).
+			name: "annotation already holds candidate — debit applied, counted as progress",
+			// slot-1 has the annotation already set to vm-a; selecting vm-a again must still
+			// debit the candidate and count the slot as annotated (patched=true).
 			partialSlots: []*v1alpha1.Reservation{
 				func() *v1alpha1.Reservation {
 					r := partialReservation("slot-1", "host-1", "old-vm", 32768, 8192)
@@ -520,8 +520,9 @@ func TestRunPhase1FillPartially(t *testing.T) {
 				paygCandidate("vm-a", "host-1", "large", 32768, 0),
 			},
 			want: phaseWant{
-				annotations:  map[string]string{"slot-1": "vm-a"}, // unchanged
-				updatedSlots: map[string]uint64{},                 // not counted as progress
+				annotations:  map[string]string{"slot-1": "vm-a"},
+				remainingMB:  map[string]uint64{"host-1/vm-a": 8192}, // 32768 - 24576 (gap)
+				updatedSlots: map[string]uint64{"slot-1": 24576},
 			},
 		},
 	}
@@ -680,9 +681,9 @@ func TestRunPhase2FillSameHost(t *testing.T) {
 			},
 		},
 		{
-			name: "annotation already holds candidate — no-op patch skipped",
-			// slot-1 annotation already set to vm-a (stale from a previous improvement pass
-			// that was later evicted). Selecting vm-a again must not be counted as progress.
+			name: "annotation already holds candidate — debit applied, counted as progress",
+			// slot-1 annotation already set to vm-a. Selecting vm-a again must still debit
+			// the candidate and count the slot (patched=true).
 			emptySlots: []*v1alpha1.Reservation{
 				func() *v1alpha1.Reservation {
 					r := emptyReservation("slot-1", "host-1", 32768)
@@ -694,8 +695,9 @@ func TestRunPhase2FillSameHost(t *testing.T) {
 				paygCandidate("vm-a", "host-1", "large", 32768, 0),
 			},
 			want: phaseWant{
-				annotations:  map[string]string{"slot-1": "vm-a"}, // unchanged
-				updatedSlots: map[string]uint64{},                 // not counted as progress
+				annotations:  map[string]string{"slot-1": "vm-a"},
+				remainingMB:  map[string]uint64{"host-1/vm-a": 0}, // fully debited
+				updatedSlots: map[string]uint64{"slot-1": 32768},
 			},
 		},
 		{
