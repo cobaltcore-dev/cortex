@@ -1376,7 +1376,7 @@ func TestCROversubscriptionRemediation(t *testing.T) {
 
 	// Shorten the configured intervals instead of mutating private controller state.
 	env.hvController.Conf.OversubscriptionGracePeriod = metav1.Duration{Duration: time.Nanosecond}
-	env.hvController.Conf.OversubscriptionMinCheckInterval = metav1.Duration{Duration: time.Nanosecond}
+	env.hvController.Conf.HostLocalAllocationMinReconcileInterval = metav1.Duration{Duration: time.Nanosecond}
 	resolved := false
 	for range 25 {
 		if result := env.reconcileHV(t, "host-1"); result.RequeueAfter == 0 {

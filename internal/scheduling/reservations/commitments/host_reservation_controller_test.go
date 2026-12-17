@@ -363,7 +363,7 @@ func TestCheckOversubscription_EvictsAfterGracePeriod(t *testing.T) {
 func TestCheckOversubscription_SkipsWhenHVNotReady(t *testing.T) {
 	scheme := newCRTestScheme(t)
 	// HV has capacity data but no Ready condition.
-	hv := hv1.Hypervisor{
+	hv := &hv1.Hypervisor{
 		ObjectMeta: metav1.ObjectMeta{Name: "host-1"},
 		Status: hv1.HypervisorStatus{
 			EffectiveCapacity: map[hv1.ResourceName]resource.Quantity{hv1.ResourceMemory: testGiB(512)},
@@ -371,28 +371,32 @@ func TestCheckOversubscription_SkipsWhenHVNotReady(t *testing.T) {
 	}
 	// Slot is oversubscribed relative to HV capacity — should NOT be evicted.
 	slot := v1alpha1.Reservation{
-		ObjectMeta: metav1.ObjectMeta{Name: "slot-1"},
+		ObjectMeta: metav1.ObjectMeta{Name: "slot-1", Namespace: ""},
 		Spec: v1alpha1.ReservationSpec{
 			Type:                         v1alpha1.ReservationTypeCommittedResource,
 			TargetHost:                   "host-1",
 			Resources:                    map[hv1.ResourceName]resource.Quantity{hv1.ResourceMemory: testGiB(768)},
 			CommittedResourceReservation: &v1alpha1.CommittedResourceReservationSpec{},
 		},
+		Status: v1alpha1.ReservationStatus{Host: "host-1"},
 	}
-	k8sClient := newCRTestClient(scheme, &slot)
+	k8sClient := newCRTestClient(scheme, hv, &slot)
 	monitor := NewReservationControllerMonitor()
 	controller := &HostReservationController{
 		Client:  k8sClient,
 		Monitor: &monitor,
-		Conf:    ReservationControllerConfig{EnableOversubscriptionReservationEviction: true},
+		Conf: ReservationControllerConfig{
+			EnableOversubscriptionCheck:              true,
+			EnableOversubscriptionReservationEviction: true,
+		},
 	}
 
-	requeue, err := controller.checkOversubscription(context.Background(), "host-1", []v1alpha1.Reservation{slot}, hv, 2*time.Minute)
+	result, err := controller.Reconcile(context.Background(), reconcileReq("host-1"))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if requeue != 0 {
-		t.Errorf("expected 0 requeue when HV not ready, got %v", requeue)
+	if result.RequeueAfter != 0 {
+		t.Errorf("expected no requeue when HV not ready, got %v", result.RequeueAfter)
 	}
 	if !controller.firstSeen["host-1"].IsZero() {
 		t.Error("expected firstSeen not set when HV not ready")
@@ -612,6 +616,7 @@ func TestHostReservationController_HostLocalPassGate(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			scheme := newCRTestScheme(t)
 			hv := hvWithInstances(testHost, "az-1", activeInstance("vm-a"))
+			hv.Status.Conditions = []metav1.Condition{hvReadyCondition()}
 			slot := crHostSlot("empty", 4096, 0, "")
 			k8sClient := newCRTestClient(scheme, hv, slot, newTestFlavorKnowledge())
 
