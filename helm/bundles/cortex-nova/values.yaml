@@ -284,9 +284,9 @@ cortex-scheduling-controllers:
       # Gives other controllers (e.g. failover) time to self-heal.
       oversubscriptionGracePeriod: "3m"
       # Enable host over-subscription detection
-      enableOversubscriptionCheck: true
+      enableHostLocalOversubscriptionCheck: true
       # When false, violations are detected and exposed via metrics but no slots are evicted.
-      enableOversubscriptionReservationEviction: true
+      enableHostLocalOversubscriptionCrReservationEviction: true
       # Reactive host-local allocation pass: when a VM arrives on (or leaves) a host, annotate the
       # best-fit matching CR reservation on that host (with that VM)
       enableHostLocalAllocation: true

@@ -39,6 +39,7 @@ import (
 	"github.com/cobaltcore-dev/cortex/api/v1alpha1"
 	"github.com/cobaltcore-dev/cortex/internal/knowledge/datasources"
 	"github.com/cobaltcore-dev/cortex/internal/knowledge/datasources/plugins/openstack"
+
 	// Register all supported OpenStack syncers through their func init().
 	_ "github.com/cobaltcore-dev/cortex/internal/knowledge/datasources/plugins/openstack/cinder"
 	_ "github.com/cobaltcore-dev/cortex/internal/knowledge/datasources/plugins/openstack/identity"
@@ -693,12 +694,12 @@ func main() {
 			}
 		}
 
-		if commitmentsConfig.ReservationController.EnableOversubscriptionCheck ||
+		if commitmentsConfig.ReservationController.EnableHostLocalOversubscriptionCheck ||
 			commitmentsConfig.ReservationController.EnableHostLocalAllocation {
 			// The monitor is only written by the oversubscription path, so register it only when
 			// that check is enabled; the host-local pass runs without it (nil Monitor).
 			var reservationControllerMonitor *commitments.ReservationControllerMonitor
-			if commitmentsConfig.ReservationController.EnableOversubscriptionCheck {
+			if commitmentsConfig.ReservationController.EnableHostLocalOversubscriptionCheck {
 				m := commitments.NewReservationControllerMonitor()
 				metrics.Registry.MustRegister(&m)
 				reservationControllerMonitor = &m

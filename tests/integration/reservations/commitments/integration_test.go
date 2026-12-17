@@ -514,9 +514,9 @@ func newIntgEnv(t *testing.T, initialObjects []client.Object, schedulerFn intgSc
 		Scheduler: newIntgScheduler(schedulerFn),
 		VMSource:  vmSource,
 		Conf: commitments.ReservationControllerConfig{
-			RequeueIntervalActive:                     metav1.Duration{Duration: 5 * time.Minute},
-			EnableOversubscriptionCheck:               true,
-			EnableOversubscriptionReservationEviction: true,
+			RequeueIntervalActive:                                metav1.Duration{Duration: 5 * time.Minute},
+			EnableHostLocalOversubscriptionCheck:                 true,
+			EnableHostLocalOversubscriptionCrReservationEviction: true,
 		},
 	}
 	if err := resCtrl.Init(context.Background(), resCtrl.Conf); err != nil {

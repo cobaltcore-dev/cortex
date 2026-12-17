@@ -284,7 +284,7 @@ func TestCheckOversubscription_StartsGracePeriod(t *testing.T) {
 	controller := &HostReservationController{
 		Client:  k8sClient,
 		Monitor: &monitor,
-		Conf:    ReservationControllerConfig{EnableOversubscriptionReservationEviction: true},
+		Conf:    ReservationControllerConfig{EnableHostLocalOversubscriptionCrReservationEviction: true},
 	}
 
 	requeue, err := controller.checkOversubscription(context.Background(), "host-1", slots, hv, 2*time.Minute)
@@ -336,7 +336,7 @@ func TestCheckOversubscription_EvictsAfterGracePeriod(t *testing.T) {
 	controller := &HostReservationController{
 		Client:    k8sClient,
 		Monitor:   &monitor,
-		Conf:      ReservationControllerConfig{EnableOversubscriptionReservationEviction: true},
+		Conf:      ReservationControllerConfig{EnableHostLocalOversubscriptionCrReservationEviction: true},
 		firstSeen: map[string]time.Time{"host-1": time.Now().Add(-3 * time.Minute)},
 	}
 
@@ -386,8 +386,8 @@ func TestCheckOversubscription_SkipsWhenHVNotReady(t *testing.T) {
 		Client:  k8sClient,
 		Monitor: &monitor,
 		Conf: ReservationControllerConfig{
-			EnableOversubscriptionCheck:              true,
-			EnableOversubscriptionReservationEviction: true,
+			EnableHostLocalOversubscriptionCheck:                 true,
+			EnableHostLocalOversubscriptionCrReservationEviction: true,
 		},
 	}
 

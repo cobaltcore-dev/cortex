@@ -67,12 +67,12 @@ type ReservationControllerConfig struct {
 	// OversubscriptionGracePeriod is how long to wait after detecting host over-subscription
 	// before evicting slots. Give other reconcilers (eg. reservation) time to update CRDs for consistent state of a host.
 	OversubscriptionGracePeriod metav1.Duration `json:"oversubscriptionGracePeriod,omitempty"`
-	// EnableOversubscriptionCheck enables the oversubscription detection path of the host, considering
+	// EnableHostLocalOversubscriptionCheck enables the oversubscription detection path of the host, considering
 	// VMs and reservations.
-	EnableOversubscriptionCheck bool `json:"enableOversubscriptionCheck,omitempty"`
-	// EnableOversubscriptionReservationEviction controls whether the oversubscription controller
+	EnableHostLocalOversubscriptionCheck bool `json:"enableHostLocalOversubscriptionCheck,omitempty"`
+	// EnableHostLocalOversubscriptionCrReservationEviction controls whether the oversubscription controller
 	// actively evicts CR reservation slots when a host is over-subscribed.
-	EnableOversubscriptionReservationEviction bool `json:"enableOversubscriptionReservationEviction,omitempty"`
+	EnableHostLocalOversubscriptionCrReservationEviction bool `json:"enableHostLocalOversubscriptionCrReservationEviction,omitempty"`
 	// EnableHostLocalAllocation enables the reactive host-local allocation matching pass in the
 	// reconciler: when a VM arrives on (or leaves) a host, check all the matching reservations on
 	// the host for possible allocation improvements, and annotate slots with VMs.

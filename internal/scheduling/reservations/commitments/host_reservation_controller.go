@@ -96,7 +96,7 @@ func (r *HostReservationController) Reconcile(ctx context.Context, req ctrl.Requ
 		}
 	}
 
-	if !r.Conf.EnableOversubscriptionCheck {
+	if !r.Conf.EnableHostLocalOversubscriptionCheck {
 		return ctrl.Result{}, nil
 	}
 
@@ -149,8 +149,8 @@ func (r *HostReservationController) checkOversubscription(
 	}
 
 	logger.Info("grace period elapsed, evicting slot", "violations", violations)
-	if !r.Conf.EnableOversubscriptionReservationEviction {
-		logger.Info("eviction disabled — violations detected but eviction skipped (enableOversubscriptionReservationEviction=false)")
+	if !r.Conf.EnableHostLocalOversubscriptionCrReservationEviction {
+		logger.Info("eviction disabled — violations detected but eviction skipped (enableHostLocalOversubscriptionCrReservationEviction=false)")
 		return gracePeriod, nil
 	}
 	target := selectEvictionTarget(ctx, allReservations, violations)
