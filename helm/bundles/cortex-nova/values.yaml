@@ -289,7 +289,7 @@ cortex-scheduling-controllers:
       enableHostLocalOversubscriptionCrReservationEviction: true
       # Reactive host-local allocation pass: when a VM arrives on (or leaves) a host, annotate the
       # best-fit matching CR reservation on that host (with that VM)
-      enableHostLocalAllocation: true
+      enableHostLocalAllocationImprovement: true
       # Minimum time between consecutive host-local reconciliations for updating reservation allocation and overload checks
       hostLocalAllocationMinReconcileInterval: 10s
       # URL of the nova external scheduler API for placement decisions

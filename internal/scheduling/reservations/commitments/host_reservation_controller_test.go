@@ -608,7 +608,7 @@ func TestHostReservationController_HostLocalPassGate(t *testing.T) {
 		wantPassRan     bool
 	}{
 		{"runs when enabled and VMSource set", true, true, true},
-		{"skipped when EnableHostLocalAllocation=false", false, true, false},
+		{"skipped when EnableHostLocalAllocationImprovement=false", false, true, false},
 		{"skipped when VMSource nil", true, false, false},
 	}
 
@@ -622,7 +622,7 @@ func TestHostReservationController_HostLocalPassGate(t *testing.T) {
 
 			controller := &HostReservationController{
 				Client: k8sClient,
-				Conf:   ReservationControllerConfig{EnableHostLocalAllocation: tt.enableHostLocal},
+				Conf:   ReservationControllerConfig{EnableHostLocalAllocationImprovement: tt.enableHostLocal},
 			}
 			if tt.withVMSource {
 				controller.VMSource = &fakeVMSource{vms: []reservations.VM{vmOnHV("vm-a", testHost, "test-flavor", 4096)}}

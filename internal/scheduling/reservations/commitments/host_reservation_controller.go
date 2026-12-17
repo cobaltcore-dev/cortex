@@ -81,7 +81,7 @@ func (r *HostReservationController) Reconcile(ctx context.Context, req ctrl.Requ
 		return ctrl.Result{}, fmt.Errorf("list reservations for host %s: %w", host, err)
 	}
 
-	if r.Conf.EnableHostLocalAllocation && r.VMSource != nil {
+	if r.Conf.EnableHostLocalAllocationImprovement && r.VMSource != nil {
 		annotated, skipped, err := runHostLocalAnnotationPass(ctx, r.Client, r.VMSource, host, &hv, allReservations.Items, logger)
 		switch {
 		case err != nil:

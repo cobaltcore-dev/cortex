@@ -73,12 +73,12 @@ type ReservationControllerConfig struct {
 	// EnableHostLocalOversubscriptionCrReservationEviction controls whether the oversubscription controller
 	// actively evicts CR reservation slots when a host is over-subscribed.
 	EnableHostLocalOversubscriptionCrReservationEviction bool `json:"enableHostLocalOversubscriptionCrReservationEviction,omitempty"`
-	// EnableHostLocalAllocation enables the reactive host-local allocation matching pass in the
+	// EnableHostLocalAllocationImprovement enables the reactive host-local allocation matching pass in the
 	// reconciler: when a VM arrives on (or leaves) a host, check all the matching reservations on
 	// the host for possible allocation improvements, and annotate slots with VMs.
-	EnableHostLocalAllocation bool `json:"enableHostLocalAllocation,omitempty"`
-	// HostLocalAllocationMinReconcileInterval is the minimum time between host-local annotation passes
-	// for the same host. Zero disables throttling.
+	EnableHostLocalAllocationImprovement bool `json:"enableHostLocalAllocationImprovement,omitempty"`
+	// HostLocalAllocationMinReconcileInterval is the minimum time between consecutive host reconciliations
+	// (allocation improvement pass + oversubscription check). Zero disables throttling.
 	HostLocalAllocationMinReconcileInterval metav1.Duration `json:"hostLocalAllocationMinReconcileInterval,omitempty"`
 	// PipelineDefault is the fallback pipeline when no FlavorGroupPipelines entry matches.
 	PipelineDefault string `json:"pipelineDefault"`

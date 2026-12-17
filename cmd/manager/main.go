@@ -695,7 +695,7 @@ func main() {
 		}
 
 		if commitmentsConfig.ReservationController.EnableHostLocalOversubscriptionCheck ||
-			commitmentsConfig.ReservationController.EnableHostLocalAllocation {
+			commitmentsConfig.ReservationController.EnableHostLocalAllocationImprovement {
 			// The monitor is only written by the oversubscription path, so register it only when
 			// that check is enabled; the host-local pass runs without it (nil Monitor).
 			var reservationControllerMonitor *commitments.ReservationControllerMonitor
