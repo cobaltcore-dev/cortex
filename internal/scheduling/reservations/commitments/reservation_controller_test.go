@@ -56,6 +56,23 @@ func newMockScheduler(hosts []string) *sched.Placement {
 	return sched.NewPlacement(fakePipelineProvider{hosts: hosts}, fakeGatherer{})
 }
 
+// errorPipeline is a pipeline that always returns an error.
+type errorPipeline struct{ err error }
+
+func (p errorPipeline) Run(sched.PlacementRequest) (sched.PlacementResult, error) {
+	return sched.PlacementResult{}, p.err
+}
+
+type errorPipelineProvider struct{ err error }
+
+func (f errorPipelineProvider) GetPipeline(string) (lib.FilterWeigherPipeline[sched.PlacementRequest], bool) {
+	return errorPipeline(f), true
+}
+
+func newErrMockScheduler(err error) *sched.Placement {
+	return sched.NewPlacement(errorPipelineProvider{err: err}, fakeGatherer{})
+}
+
 // mockDomainResolver is a test double for DomainResolver.
 type mockDomainResolver struct {
 	// names maps domainID → name returned on success.
@@ -1259,6 +1276,78 @@ func TestReconcile_RevokesReadyWhenTargetHostCleared(t *testing.T) {
 	}
 	if cond != nil && cond.Reason != "PlacementRevoked" {
 		t.Errorf("expected reason PlacementRevoked, got %q", cond.Reason)
+	}
+}
+
+// ============================================================================
+// Test: reconcileUnplaced
+// ============================================================================
+
+func TestReconcileUnplaced(t *testing.T) {
+	scheme := newCRTestScheme(t)
+	tests := []struct {
+		name           string
+		scheduler      *sched.Placement
+		wantCondReason string // empty = no condition check
+	}{
+		{
+			name:           "no hosts returned — NoHostsFound condition, error",
+			scheduler:      newMockScheduler([]string{}),
+			wantCondReason: "NoHostsFound",
+		},
+		{
+			name:      "pipeline error — returns error, TargetHost unchanged",
+			scheduler: newErrMockScheduler(errors.New("pipeline error")),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			res := &v1alpha1.Reservation{
+				ObjectMeta: metav1.ObjectMeta{Name: "slot-1"},
+				Spec: v1alpha1.ReservationSpec{
+					Type: v1alpha1.ReservationTypeCommittedResource,
+					CommittedResourceReservation: &v1alpha1.CommittedResourceReservationSpec{
+						ResourceName: "test-flavor",
+						ProjectID:    "test-project",
+					},
+					Resources: map[hv1.ResourceName]resource.Quantity{
+						hv1.ResourceMemory: resource.MustParse("4Gi"),
+						hv1.ResourceCPU:    resource.MustParse("2"),
+					},
+				},
+			}
+			k8sClient := newCRTestClient(scheme, res, newTestFlavorKnowledge(),
+				&hv1.Hypervisor{ObjectMeta: metav1.ObjectMeta{Name: "test-host-1"}})
+
+			reconciler := &CommitmentReservationController{
+				Client:    k8sClient,
+				Scheme:    scheme,
+				Conf:      ReservationControllerConfig{},
+				Scheduler: tt.scheduler,
+			}
+
+			_, err := reconciler.Reconcile(context.Background(), ctrl.Request{
+				NamespacedName: types.NamespacedName{Name: res.Name},
+			})
+			if err == nil {
+				t.Fatal("expected error, got nil")
+			}
+
+			var updated v1alpha1.Reservation
+			if err2 := k8sClient.Get(context.Background(), client.ObjectKey{Name: "slot-1"}, &updated); err2 != nil {
+				t.Fatalf("get: %v", err2)
+			}
+			if updated.Spec.TargetHost != "" {
+				t.Errorf("Spec.TargetHost should stay empty, got %q", updated.Spec.TargetHost)
+			}
+			if tt.wantCondReason != "" {
+				cond := meta.FindStatusCondition(updated.Status.Conditions, v1alpha1.ReservationConditionReady)
+				if cond == nil || cond.Reason != tt.wantCondReason {
+					t.Errorf("expected condition reason %q, got %v", tt.wantCondReason, cond)
+				}
+			}
+		})
 	}
 }
 

@@ -355,13 +355,33 @@ func (r *CommitmentReservationController) reconcileUnplaced(ctx context.Context,
 		},
 	}
 
-	out, err := r.Scheduler.Run(ctx, schedReq, nil, nil)
+	var placedHost string
+	post := func(ctx context.Context, req sched.PlacementRequest, result sched.PlacementResult, runErr error) error {
+		if runErr != nil {
+			return runErr
+		}
+		if len(result.OrderedHosts) == 0 {
+			return nil // caller checks placedHost == "" to detect this
+		}
+		placedHost = result.OrderedHosts[0]
+		old := res.DeepCopy()
+		res.Spec.TargetHost = placedHost
+		return r.Patch(ctx, res, client.MergeFrom(old))
+	}
+	_, err = r.Scheduler.Run(ctx, schedReq, nil, post)
 	if err != nil {
-		logger.Error(err, "failed to schedule reservation")
+		if placedHost != "" {
+			if client.IgnoreNotFound(err) == nil {
+				return ctrl.Result{}, nil
+			}
+			logger.Error(err, "failed to patch reservation spec")
+		} else {
+			logger.Error(err, "failed to schedule reservation")
+		}
 		return ctrl.Result{}, err
 	}
 
-	if len(out.OrderedHosts) == 0 {
+	if placedHost == "" {
 		logger.Info("no hosts found for reservation, will retry", "reservation", res.Name, "flavorName", resourceName)
 		old := res.DeepCopy()
 		meta.SetStatusCondition(&res.Status.Conditions, metav1.Condition{
@@ -382,21 +402,10 @@ func (r *CommitmentReservationController) reconcileUnplaced(ctx context.Context,
 		return ctrl.Result{}, fmt.Errorf("no hosts found for reservation %s (flavor %s)", res.Name, resourceName)
 	}
 
-	// Update the reservation Spec with the found host (idx 0)
+	// Spec.TargetHost was set inside the PostHook, under the scheduling lock.
 	// Only update Spec here - the Status will be synced in the next reconcile cycle
 	// This avoids race conditions from doing two patches in one reconcile
-	host := out.OrderedHosts[0]
-	logger.Info("found host for reservation", "host", host, "flavorName", resourceName)
-
-	old := res.DeepCopy()
-	res.Spec.TargetHost = host
-	if err := r.Patch(ctx, res, client.MergeFrom(old)); err != nil {
-		if client.IgnoreNotFound(err) != nil {
-			logger.Error(err, "failed to patch reservation spec")
-			return ctrl.Result{}, err
-		}
-		return ctrl.Result{}, nil
-	}
+	logger.Info("found host for reservation", "host", placedHost, "flavorName", resourceName)
 
 	return ctrl.Result{}, nil
 }
