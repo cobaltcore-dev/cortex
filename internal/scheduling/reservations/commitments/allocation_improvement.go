@@ -48,7 +48,7 @@ func improveSlotAllocations(
 	logger logr.Logger,
 ) error {
 
-	logger = logger.WithName("improve-cr-allocations").WithValues("cr", cr.Name)
+	logger = logger.WithName("improve-cr-allocations")
 
 	// Fetch the full slot set for this CR.
 	var slotList v1alpha1.ReservationList
@@ -127,11 +127,19 @@ func improveSlotAllocations(
 		return nil // all slots fully allocated; nothing to improve
 	}
 
+	n0 := len(p.updatedSlotsAllocationResources)
 	p.runPhase1FillPartially(ctx)
+	phase1 := len(p.updatedSlotsAllocationResources) - n0
+
+	n1 := len(p.updatedSlotsAllocationResources)
 	p.runPhase2FillSameHost(ctx)
+	phase2 := len(p.updatedSlotsAllocationResources) - n1
+
+	n2 := len(p.updatedSlotsAllocationResources)
 	if err := p.runPhase3GlobalRemapping(ctx); err != nil {
 		return err
 	}
+	phase3 := len(p.updatedSlotsAllocationResources) - n2
 
 	var addedAllocatedMB uint64
 	for _, q := range p.updatedSlotsAllocationResources {
@@ -149,7 +157,9 @@ func improveSlotAllocations(
 		logFn = logger.Info
 	}
 	logFn("allocation improvement pass complete",
-		"annotatedSlots", len(p.updatedSlotsAllocationResources),
+		"phase1AnnotatedSlots", phase1,
+		"phase2AnnotatedSlots", phase2,
+		"phase3RemappedSlots", phase3,
 		"totalSlots", totalSlots,
 		"paygCandidates", totalCandidates,
 		"addedAllocatedMB", addedAllocatedMB,
@@ -273,7 +283,9 @@ func (p *slotImprovementPass) runPhase3GlobalRemapping(ctx context.Context) erro
 			continue
 		}
 
-		newSlot, err := newPaygReservation(state, chosen, committedMB, chosen.RemainingCPUCores(), p.flavorGroup, "improvement-pass", p.cr, p.scheme)
+		// New slot is created without AnnotationCandidateAllocation; the host local annotator
+		// will annotate it reactively once Status.Host is set by the CR reconciler.
+		newSlot, err := newPaygSizedReservation(state, chosen, committedMB, chosen.RemainingCPUCores(), p.flavorGroup, "improvement-pass", p.cr, p.scheme)
 		if err != nil {
 			p.logger.Error(err, "phase 3: failed to build replacement slot", "slot", slot.Name)
 			continue

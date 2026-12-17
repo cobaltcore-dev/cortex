@@ -639,8 +639,8 @@ func TestApplyCommitmentState_PAYG(t *testing.T) {
 				if res.Spec.CommittedResourceReservation == nil {
 					t.Fatal("CommittedResourceReservation is nil")
 				}
-				if res.Annotations[v1alpha1.AnnotationCandidateAllocation] != vmUUID {
-					t.Errorf("expected annotation %s=%q, got %q", v1alpha1.AnnotationCandidateAllocation, vmUUID, res.Annotations[v1alpha1.AnnotationCandidateAllocation])
+				if res.Annotations[v1alpha1.AnnotationCandidateAllocation] != "" {
+					t.Errorf("expected no candidate annotation at creation, got %q", res.Annotations[v1alpha1.AnnotationCandidateAllocation])
 				}
 				if res.Spec.CommittedResourceReservation.ResourceName != "small" {
 					t.Errorf("ResourceName: want %q, got %q", "small", res.Spec.CommittedResourceReservation.ResourceName)
@@ -709,8 +709,8 @@ func TestApplyCommitmentState_PAYG(t *testing.T) {
 				if res.Spec.TargetHost != hvName {
 					t.Errorf("TargetHost: want %q, got %q", hvName, res.Spec.TargetHost)
 				}
-				if res.Annotations[v1alpha1.AnnotationCandidateAllocation] != vmUUID {
-					t.Errorf("expected annotation %s=%q, got %q", v1alpha1.AnnotationCandidateAllocation, vmUUID, res.Annotations[v1alpha1.AnnotationCandidateAllocation])
+				if res.Annotations[v1alpha1.AnnotationCandidateAllocation] != "" {
+					t.Errorf("expected no candidate annotation at creation, got %q", res.Annotations[v1alpha1.AnnotationCandidateAllocation])
 				}
 				wantMem := int64(4) * 1024 * 1024 * 1024
 				memQty := res.Spec.Resources[hv1.ResourceMemory]
@@ -777,9 +777,17 @@ func TestApplyCommitmentState_PAYG(t *testing.T) {
 				if len(touched) != 1 {
 					t.Fatalf("want 1 slot, got %d", len(touched))
 				}
-				if touched[0].Annotations[v1alpha1.AnnotationCandidateAllocation] != "vm-small" {
-					t.Errorf("expected vm-small (8GiB exact fit), got annotation: %v",
-						touched[0].Annotations[v1alpha1.AnnotationCandidateAllocation])
+				if touched[0].Spec.TargetHost != hvName {
+					t.Errorf("TargetHost: want %q, got %q", hvName, touched[0].Spec.TargetHost)
+				}
+				if touched[0].Annotations[v1alpha1.AnnotationCandidateAllocation] != "" {
+					t.Errorf("expected no candidate annotation at creation, got %q", touched[0].Annotations[v1alpha1.AnnotationCandidateAllocation])
+				}
+				// best-fit picks vm-small (8GiB exact fit); slot should be sized to delta = 8GiB
+				wantMem := int64(8) * 1024 * 1024 * 1024
+				memQty := touched[0].Spec.Resources[hv1.ResourceMemory]
+				if got := memQty.Value(); got != wantMem {
+					t.Errorf("slot memory: want %d (8GiB), got %d", wantMem, got)
 				}
 			},
 		},
@@ -795,10 +803,13 @@ func TestApplyCommitmentState_PAYG(t *testing.T) {
 				if len(touched) != 1 {
 					t.Fatalf("want 1 slot, got %d", len(touched))
 				}
-				if touched[0].Annotations[v1alpha1.AnnotationCandidateAllocation] != "vm-small" {
-					t.Errorf("expected smallest oversized vm-small, got annotation: %v",
-						touched[0].Annotations[v1alpha1.AnnotationCandidateAllocation])
+				if touched[0].Spec.TargetHost != hvName {
+					t.Errorf("TargetHost: want %q, got %q", hvName, touched[0].Spec.TargetHost)
 				}
+				if touched[0].Annotations[v1alpha1.AnnotationCandidateAllocation] != "" {
+					t.Errorf("expected no candidate annotation at creation, got %q", touched[0].Annotations[v1alpha1.AnnotationCandidateAllocation])
+				}
+				// undersize: slot capped to delta (4GiB), not to VM size
 				wantMem := int64(4) * 1024 * 1024 * 1024
 				memQty := touched[0].Spec.Resources[hv1.ResourceMemory]
 				if got := memQty.Value(); got != wantMem {
@@ -823,28 +834,30 @@ func TestApplyCommitmentState_PAYG(t *testing.T) {
 			enablePayg:       true,
 			desiredMemoryGiB: 40,
 			validateTouched: func(t *testing.T, touched []v1alpha1.Reservation) {
-				// 2 PAYG slots + 1 blind slot for remaining (40-32-8=0, so actually just 2)
+				// 2 PAYG slots (large=32GiB + small=8GiB = 40GiB exact); no blind slot needed.
 				var preAllocated int
-				usedVMs := make(map[string]bool)
+				slotSizes := make(map[int64]bool)
 				for _, res := range touched {
 					if res.Spec.TargetHost != "" {
 						preAllocated++
-						if vm := res.Annotations[v1alpha1.AnnotationCandidateAllocation]; vm != "" {
-							usedVMs[vm] = true
-						}
+						q := res.Spec.Resources[hv1.ResourceMemory]
+						slotSizes[q.Value()] = true
 					}
 				}
 				if preAllocated != 2 {
 					t.Errorf("want 2 pre-allocated slots, got %d", preAllocated)
 				}
-				if !usedVMs["vm-large"] {
-					t.Error("expected vm-large (32GiB) to be used in round 1")
+				large := int64(32) * 1024 * 1024 * 1024
+				small := int64(8) * 1024 * 1024 * 1024
+				medium := int64(16) * 1024 * 1024 * 1024
+				if !slotSizes[large] {
+					t.Error("expected 32GiB slot (vm-large, round 1)")
 				}
-				if !usedVMs["vm-small"] {
-					t.Error("expected vm-small (8GiB) to be used in round 2")
+				if !slotSizes[small] {
+					t.Error("expected 8GiB slot (vm-small, round 2)")
 				}
-				if usedVMs["vm-medium"] {
-					t.Error("expected vm-medium (16GiB) to be skipped (large+small = exact fit)")
+				if slotSizes[medium] {
+					t.Error("expected no 16GiB slot (vm-medium skipped, large+small = exact fit)")
 				}
 			},
 		},
@@ -944,8 +957,8 @@ func TestApplyCommitmentState_PAYG(t *testing.T) {
 		if res.Spec.TargetHost != hvName {
 			t.Errorf("TargetHost: want %q, got %q", hvName, res.Spec.TargetHost)
 		}
-		if res.Annotations[v1alpha1.AnnotationCandidateAllocation] != vmID {
-			t.Errorf("expected annotation %s=%q, got %q", v1alpha1.AnnotationCandidateAllocation, vmID, res.Annotations[v1alpha1.AnnotationCandidateAllocation])
+		if res.Annotations[v1alpha1.AnnotationCandidateAllocation] != "" {
+			t.Errorf("expected no candidate annotation at creation, got %q", res.Annotations[v1alpha1.AnnotationCandidateAllocation])
 		}
 		wantMem := int64(4080) * 1024 * 1024
 		memQty := res.Spec.Resources[hv1.ResourceMemory]
@@ -1399,10 +1412,10 @@ func TestSelectFlavor(t *testing.T) {
 }
 
 // ============================================================================
-// Tests: newPaygReservation — proportional CPU slot sizing
+// Tests: newPaygSizedReservation — proportional CPU slot sizing
 // ============================================================================
 
-func TestNewPaygReservation_CPUScaling(t *testing.T) {
+func TestNewPaygSizedReservation_CPUScaling(t *testing.T) {
 	state := &CommitmentState{
 		CommitmentUUID:  "test-uuid",
 		ProjectID:       "project-1",
@@ -1530,7 +1543,7 @@ func TestNewPaygReservation_CPUScaling(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			reservation, err := newPaygReservation(state, tt.candidate, tt.slotMemoryMB, tt.candidate.RemainingCPUCores(), tt.flavorGroup, "test", nil, nil)
+			reservation, err := newPaygSizedReservation(state, tt.candidate, tt.slotMemoryMB, tt.candidate.RemainingCPUCores(), tt.flavorGroup, "test", nil, nil)
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}

@@ -82,12 +82,15 @@ func (r *HostReservationController) Reconcile(ctx context.Context, req ctrl.Requ
 	}
 
 	if r.Conf.EnableHostLocalAllocationImprovement && r.VMSource != nil {
-		annotated, skipped, err := runHostLocalAnnotationPass(ctx, r.Client, r.VMSource, host, &hv, allReservations.Items, logger)
+		annotated, skipped, coverageBeforePct, coverageAfterPct, err := runHostLocalAnnotationPass(ctx, r.Client, r.VMSource, host, &hv, allReservations.Items, logger)
 		switch {
 		case err != nil:
 			logger.Error(err, "host-local allocation pass failed")
 		case annotated > 0:
-			logger.Info("host-local allocation pass complete", "annotated", annotated, "skipped", skipped)
+			logger.Info("host-local allocation pass complete",
+				"annotated", annotated, "skipped", skipped,
+				"coverageBefore", fmt.Sprintf("%d%%", coverageBeforePct),
+				"coverageAfter", fmt.Sprintf("%d%%", coverageAfterPct))
 		default:
 			logger.V(1).Info("host-local allocation pass complete", "annotated", annotated, "skipped", skipped)
 		}

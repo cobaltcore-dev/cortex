@@ -167,6 +167,7 @@ func (r *CommitmentReservationController) reconcileEvicted(ctx context.Context, 
 	res.Status.Host = ""
 	if res.Status.CommittedResourceReservation != nil {
 		res.Status.CommittedResourceReservation.Allocation = nil
+		res.Status.CommittedResourceReservation.AllocationSummary = ""
 	}
 	meta.SetStatusCondition(&res.Status.Conditions, metav1.Condition{
 		Type:               v1alpha1.ReservationConditionReady,
@@ -544,6 +545,9 @@ func (r *CommitmentReservationController) reconcileAllocations(ctx context.Conte
 		logger.V(1).Info("reconciled allocations, nothing has changed")
 	} else {
 		res.Status.CommittedResourceReservation.Allocation = newStatusAllocations
+		res.Status.CommittedResourceReservation.AllocationSummary = computeAllocationSummary(
+			newStatusAllocations, res.Spec.Resources[hv1.ResourceMemory],
+		)
 		if err := r.Status().Patch(ctx, res, client.MergeFrom(old)); err != nil {
 			if client.IgnoreNotFound(err) == nil {
 				logger.Info("reservation not found, nothing to patch, probably deleted in the meantime", "reservation", res.Name)

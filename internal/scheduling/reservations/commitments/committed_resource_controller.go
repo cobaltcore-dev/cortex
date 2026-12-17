@@ -291,14 +291,14 @@ func (r *CommittedResourceController) reconcileCommitted(ctx context.Context, lo
 	}
 	if anyFailed {
 		if cr.Spec.AllowRejection {
-			logger.Info("committed placement failed, rolling back to accepted spec", "reason", failReason, "firstSlotReason", firstSlotReason, "slotsReady", readySlots, "slotsTotal", result.TotalSlots, "failedSlots", failedSlots)
+			logger.Info("committed placement failed, rolling back to accepted spec", "reason", failReason, "firstSlotReason", firstSlotReason, "flavor", cr.Spec.FlavorGroupName, "slotsReady", readySlots, "slotsTotal", result.TotalSlots, "failedSlots", failedSlots)
 			if rollbackErr := r.rollbackToAccepted(ctx, logger, cr); rollbackErr != nil {
 				return ctrl.Result{}, rollbackErr
 			}
 			return ctrl.Result{}, r.setNotReady(ctx, cr, v1alpha1.CommittedResourceReasonRejected, failReason)
 		}
 		delay := r.retryDelay(cr)
-		logger.Info("committed placement failed, will retry", "reason", failReason, "firstSlotReason", firstSlotReason, "slotsReady", readySlots, "slotsTotal", result.TotalSlots, "failedSlots", failedSlots, "requeueAfter", delay)
+		logger.Info("committed placement failed, will retry", "reason", failReason, "firstSlotReason", firstSlotReason, "flavor", cr.Spec.FlavorGroupName, "slotsReady", readySlots, "slotsTotal", result.TotalSlots, "failedSlots", failedSlots, "requeueAfter", delay)
 		if setErr := r.setNotReadyRetry(ctx, cr, failReason); setErr != nil {
 			logger.V(1).Info("status update failed after placement failure, will be corrected on next reconcile", "err", setErr)
 		}

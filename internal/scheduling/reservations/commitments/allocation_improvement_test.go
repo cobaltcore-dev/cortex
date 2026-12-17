@@ -132,7 +132,7 @@ func remainingMB(idx map[string]map[string]PAYGCandidate, hvName, vmID string) u
 	return 0
 }
 
-// testCR returns a minimal CommittedResource valid for FromCommittedResource and newPaygReservation.
+// testCR returns a minimal CommittedResource valid for FromCommittedResource and newPaygSizedReservation.
 func testCR() *v1alpha1.CommittedResource {
 	return &v1alpha1.CommittedResource{
 		ObjectMeta: metav1.ObjectMeta{Name: "test-cr"},
@@ -167,9 +167,11 @@ type phaseWant struct {
 	deletedSlots []string
 	// Phase 3: slot names that must still exist after the run.
 	survivingSlots []string
-	// Phase 3: new slot name → expected AnnotationCandidateAllocation VMID.
-	// Key is the expected annotation VMID; value is the expected GenerateName prefix.
+	// Phase 3: new slots expected to be created, keyed by TargetHost.
+	// Value is the expected GenerateName prefix. Use newSlotsSizeMB to also check slot memory.
 	newSlots map[string]string
+	// Phase 3: TargetHost → expected slot memory in MB for new slots (optional, 0 = skip check).
+	newSlotsSizeMB map[string]uint64
 }
 
 // runSlotPhaseTest is the shared runner for all three slot-improvement phase tests.
@@ -324,23 +326,29 @@ func runSlotPhaseTest(
 		if err := k8sClient.List(context.Background(), &allRes); err != nil {
 			t.Fatalf("list reservations for new-slot check: %v", err)
 		}
-		// Build map: vmID annotation → GenerateName for new (non-pre-existing) slots.
-		found := make(map[string]string)
+		// Build map: TargetHost → GenerateName for new (non-pre-existing) slots.
+		found := make(map[string]v1alpha1.Reservation)
 		for _, res := range allRes.Items {
 			if preExisting[res.Name] {
 				continue
 			}
-			vmID := res.Annotations[v1alpha1.AnnotationCandidateAllocation]
-			found[vmID] = res.GenerateName
+			found[res.Spec.TargetHost] = res
 		}
-		for wantVMID, wantGenName := range want.newSlots {
-			gotGenName, ok := found[wantVMID]
+		for wantHost, wantGenName := range want.newSlots {
+			gotRes, ok := found[wantHost]
 			if !ok {
-				t.Errorf("expected new slot for vm %q was not created", wantVMID)
+				t.Errorf("expected new slot on host %q was not created", wantHost)
 				continue
 			}
-			if gotGenName != wantGenName {
-				t.Errorf("new slot for vm %q: want GenerateName %q, got %q", wantVMID, wantGenName, gotGenName)
+			if gotRes.GenerateName != wantGenName {
+				t.Errorf("new slot for host %q: want GenerateName %q, got %q", wantHost, wantGenName, gotRes.GenerateName)
+			}
+			if wantMB, check := want.newSlotsSizeMB[wantHost]; check && wantMB != 0 {
+				q := gotRes.Spec.Resources[hv1.ResourceMemory]
+				gotMB := uint64(q.Value()) / (1024 * 1024) //nolint:gosec // memory values won't overflow
+				if gotMB != wantMB {
+					t.Errorf("new slot on host %q: want %d MiB, got %d MiB", wantHost, wantMB, gotMB)
+				}
 			}
 		}
 		if len(found) != len(want.newSlots) {
@@ -798,9 +806,8 @@ func TestRunPhase3GlobalRemapping(t *testing.T) {
 			},
 			want: phaseWant{
 				deletedSlots: []string{"slot-stranded"},
-				// new slot: generateName prefix "commitment-test-commit-uuid-", annotation points to vm-a
-				newSlots:    map[string]string{"vm-a": "commitment-test-commit-uuid-"},
-				remainingMB: map[string]uint64{"live-host/vm-a": 0},
+				newSlots:     map[string]string{"live-host": "commitment-test-commit-uuid-"},
+				remainingMB:  map[string]uint64{"live-host/vm-a": 0},
 			},
 		},
 		{
@@ -815,9 +822,10 @@ func TestRunPhase3GlobalRemapping(t *testing.T) {
 				paygCandidate("vm-medium", "hv-1", "medium", 16384, 0),
 			},
 			want: phaseWant{
-				deletedSlots: []string{"slot-stranded"},
-				newSlots:     map[string]string{"vm-medium": "commitment-test-commit-uuid-"},
-				remainingMB:  map[string]uint64{"hv-1/vm-medium": 0, "hv-1/vm-small": 8192},
+				deletedSlots:   []string{"slot-stranded"},
+				newSlots:       map[string]string{"hv-1": "commitment-test-commit-uuid-"},
+				newSlotsSizeMB: map[string]uint64{"hv-1": 16384}, // fallback picks vm-medium (largest)
+				remainingMB:    map[string]uint64{"hv-1/vm-medium": 0, "hv-1/vm-small": 8192},
 			},
 		},
 		{
@@ -835,7 +843,7 @@ func TestRunPhase3GlobalRemapping(t *testing.T) {
 			want: phaseWant{
 				deletedSlots:   []string{"slot-small"},
 				survivingSlots: []string{"slot-large"},
-				newSlots:       map[string]string{"vm-a": "commitment-test-commit-uuid-"},
+				newSlots:       map[string]string{"live-host": "commitment-test-commit-uuid-"},
 				remainingMB:    map[string]uint64{"live-host/vm-a": 0},
 			},
 		},
@@ -851,9 +859,10 @@ func TestRunPhase3GlobalRemapping(t *testing.T) {
 				paygCandidate("vm-large", "hv-1", "large", 32768, 0),
 			},
 			want: phaseWant{
-				deletedSlots: []string{"slot-stranded"},
-				newSlots:     map[string]string{"vm-medium": "commitment-test-commit-uuid-"},
-				remainingMB:  map[string]uint64{"hv-1/vm-medium": 0, "hv-1/vm-small": 8192, "hv-1/vm-large": 32768},
+				deletedSlots:   []string{"slot-stranded"},
+				newSlots:       map[string]string{"hv-1": "commitment-test-commit-uuid-"},
+				newSlotsSizeMB: map[string]uint64{"hv-1": 16384}, // smallest-fit picks vm-medium (16384 >= 16384)
+				remainingMB:    map[string]uint64{"hv-1/vm-medium": 0, "hv-1/vm-small": 8192, "hv-1/vm-large": 32768},
 			},
 		},
 	}

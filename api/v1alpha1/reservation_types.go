@@ -285,6 +285,11 @@ type CommittedResourceReservationStatus struct {
 	// Value: allocation details including resource consumption and object reference.
 	// +kubebuilder:validation:Optional
 	Allocation map[string]CommittedResourceAllocation `json:"allocation,omitempty"`
+
+	// AllocationSummary is a compact human-readable summary of the current allocation for kubectl wide view.
+	// Format: "N VMs · cpu:X · mem:YGi · Z% mem"
+	// +kubebuilder:validation:Optional
+	AllocationSummary string `json:"allocationSummary,omitempty"`
 }
 
 // FailoverReservationStatus defines the status fields specific to failover reservations.
@@ -443,8 +448,7 @@ type ReservationStatus struct {
 // +kubebuilder:printcolumn:name="Resources",type="string",JSONPath=".spec.resources"
 // +kubebuilder:printcolumn:name="LastChanged",type="date",JSONPath=".status.failoverReservation.lastChanged",priority=1
 // +kubebuilder:printcolumn:name="AcknowledgedAt",type="date",JSONPath=".status.failoverReservation.acknowledgedAt",priority=1
-// +kubebuilder:printcolumn:name="CR alloc VMs",type="string",JSONPath=".status.committedResourceReservation.allocation.*.objectRef.name",priority=1
-// +kubebuilder:printcolumn:name="CR alloc resources",type="string",JSONPath=".status.committedResourceReservation.allocation.*.resources",priority=1
+// +kubebuilder:printcolumn:name="CR Alloc",type="string",JSONPath=".status.committedResourceReservation.allocationSummary",priority=1
 // +kubebuilder:printcolumn:name="CR CandidateVM",type="string",JSONPath=".metadata.annotations['reservations\\.cortex\\.cloud/candidate-allocation']",priority=1
 
 // Reservation is the Schema for the reservations API

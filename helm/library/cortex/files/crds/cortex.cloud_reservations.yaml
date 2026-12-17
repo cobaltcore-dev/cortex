@@ -68,12 +68,8 @@ spec:
       name: AcknowledgedAt
       priority: 1
       type: date
-    - jsonPath: .status.committedResourceReservation.allocation.*.objectRef.name
-      name: CR alloc VMs
-      priority: 1
-      type: string
-    - jsonPath: .status.committedResourceReservation.allocation.*.resources
-      name: CR alloc resources
+    - jsonPath: .status.committedResourceReservation.allocationSummary
+      name: CR Alloc
       priority: 1
       type: string
     - jsonPath: .metadata.annotations['reservations\.cortex\.cloud/candidate-allocation']
@@ -343,6 +339,11 @@ spec:
                       Key: workload UUID (vmUUID for virtual machines)
                       Value: allocation details including resource consumption and object reference.
                     type: object
+                  allocationSummary:
+                    description: |-
+                      AllocationSummary is a compact human-readable summary of the current allocation for kubectl wide view.
+                      Format: "N VMs · cpu:X · mem:YGi · Z% mem"
+                    type: string
                 type: object
               conditions:
                 description: |-
