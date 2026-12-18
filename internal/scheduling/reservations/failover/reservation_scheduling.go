@@ -42,41 +42,27 @@ func InferFailoverPipeline(extraSpecs map[string]string) string {
 	return "kvm-general-purpose-load-balancing"
 }
 
-func (c *FailoverReservationController) queryHypervisorsFromScheduler(ctx context.Context, vm reservations.VM, allHypervisors []string, pipeline string, resSpec resolvedReservationSpec, intent v1alpha1.SchedulingIntent, opts scheduling.Options) ([]string, error) {
-	logger := LoggerFromContext(ctx)
-
-	// Build list of eligible hypervisors (excluding VM's current hypervisor)
-	eligibleHypervisors := make([]api.ExternalSchedulerHost, 0, len(allHypervisors))
+// buildFailoverPlacementRequest constructs a PlacementRequest for a failover scheduling call.
+// Returns an error if vm.CurrentHypervisor is the only hypervisor (no eligible candidates).
+func buildFailoverPlacementRequest(vm reservations.VM, allHypervisors []string, pipeline string, intent v1alpha1.SchedulingIntent, opts scheduling.Options, resSpec resolvedReservationSpec) (compute.PlacementRequest, error) {
+	hosts := make([]compute.Host, 0, len(allHypervisors))
+	weights := make(map[string]float64, len(allHypervisors))
 	for _, hypervisor := range allHypervisors {
 		if hypervisor == vm.CurrentHypervisor {
-			continue // VM's current hypervisor
+			continue
 		}
-		eligibleHypervisors = append(eligibleHypervisors, api.ExternalSchedulerHost{
-			ComputeHost: hypervisor,
-		})
+		hosts = append(hosts, compute.Host{ComputeHost: hypervisor})
+		weights[hypervisor] = 0.0
 	}
-
-	if len(eligibleHypervisors) == 0 {
-		logger.V(1).Info("no eligible hypervisors for failover reservation",
-			"vmCurrentHypervisor", vm.CurrentHypervisor)
-		return nil, fmt.Errorf("no eligible hypervisors for failover reservation (VM is on %s)", vm.CurrentHypervisor)
+	if len(hosts) == 0 {
+		return compute.PlacementRequest{}, fmt.Errorf("no eligible hypervisors for failover reservation (VM is on %s)", vm.CurrentHypervisor)
 	}
-
-	ignoreHypervisors := []string{vm.CurrentHypervisor}
-
-	// Build the typed scheduler request directly (in-process; no HTTP). KVM
-	// failover reservations gather all candidates; the eligible list is a
+	requiredTraits, forbiddenTraits := api.SplitTraits(vm.FlavorExtraSpecs)
+	// KVM failover reservations gather all candidates; the eligible list is a
 	// starting set. The filter_correct_az filter excludes hosts outside the VM's
 	// AZ. ImageHypervisorType is irrelevant here: filter_image_properties skips
 	// the failover/reuse reservation intents.
-	hosts := make([]compute.Host, 0, len(eligibleHypervisors))
-	weights := make(map[string]float64, len(eligibleHypervisors))
-	for _, h := range eligibleHypervisors {
-		hosts = append(hosts, compute.Host{ComputeHost: h.ComputeHost, HypervisorHostname: h.HypervisorHostname})
-		weights[h.ComputeHost] = 0.0
-	}
-	requiredTraits, forbiddenTraits := api.SplitTraits(vm.FlavorExtraSpecs)
-	schedReq := compute.PlacementRequest{
+	return compute.PlacementRequest{
 		Pipeline:              pipeline,
 		GatherAllCandidates:   true,
 		HypervisorFamily:      api.HypervisorFamilyKVM,
@@ -89,20 +75,30 @@ func (c *FailoverReservationController) queryHypervisorsFromScheduler(ctx contex
 		ProjectID:             vm.ProjectID,
 		DomainName:            vm.DomainName,
 		AvailabilityZone:      vm.AvailabilityZone,
-		IgnoreHosts:           ignoreHypervisors,
+		IgnoreHosts:           []string{vm.CurrentHypervisor},
 		ResourceGroup:         resSpec.ResourceGroup(vm.FlavorName),
 		RequiredTraits:        requiredTraits,
 		ForbiddenTraits:       forbiddenTraits,
 		RequestedCapabilities: api.HypervisorTypeCapability(vm.FlavorExtraSpecs, true),
 		AcceleratorsRequested: api.RequestsAccelerators(vm.FlavorExtraSpecs),
 		InstanceCapacity:      api.CapacityFromVCPUsMemoryMB(resSpec.VCPUs, resSpec.MemoryMB),
+	}, nil
+}
+
+func (c *FailoverReservationController) queryHypervisorsFromScheduler(ctx context.Context, vm reservations.VM, allHypervisors []string, pipeline string, resSpec resolvedReservationSpec, intent v1alpha1.SchedulingIntent, opts scheduling.Options) ([]string, error) {
+	logger := LoggerFromContext(ctx)
+
+	schedReq, err := buildFailoverPlacementRequest(vm, allHypervisors, pipeline, intent, opts, resSpec)
+	if err != nil {
+		logger.V(1).Info("no eligible hypervisors for failover reservation", "vmCurrentHypervisor", vm.CurrentHypervisor)
+		return nil, err
 	}
 
 	logger.V(1).Info("scheduling failover reservation",
 		"vmUUID", vm.UUID,
 		"pipeline", pipeline,
-		"eligibleHypervisors", len(eligibleHypervisors),
-		"ignoreHypervisors", ignoreHypervisors)
+		"eligibleHypervisors", len(schedReq.Hosts),
+		"ignoreHypervisors", schedReq.IgnoreHosts)
 
 	out, err := c.runScheduler(ctx, schedReq)
 	if err != nil {
@@ -113,8 +109,8 @@ func (c *FailoverReservationController) queryHypervisorsFromScheduler(ctx contex
 	logger.V(1).Info("scheduler returned hypervisors for failover reservation",
 		"vmUUID", vm.UUID,
 		"pipeline", pipeline,
-		"eligibleHypervisors", len(eligibleHypervisors),
-		"ignoreHypervisors", ignoreHypervisors,
+		"eligibleHypervisors", len(schedReq.Hosts),
+		"ignoreHypervisors", schedReq.IgnoreHosts,
 		"returnedHypervisors", out.OrderedHosts)
 
 	return out.OrderedHosts, nil
@@ -277,9 +273,9 @@ func (c *FailoverReservationController) validateVMViaSchedulerEvacuation(
 	return slices.Contains(hosts, reservationHost), nil
 }
 
-// scheduleAndBuildNewFailoverReservation schedules a failover reservation for a VM.
-// Returns the built reservation (in-memory only, not persisted).
-// The caller is responsible for persisting the reservation to the cluster.
+// scheduleAndBuildNewFailoverReservation schedules a failover reservation for a VM and
+// creates it in the cluster under the scheduling lock via a PostHook.
+// Returns the created reservation (already persisted to the cluster).
 // excludeHypervisors is a set of hypervisors to exclude from consideration (e.g., hypervisors
 // that already had a new reservation created in this reconcile cycle).
 func (c *FailoverReservationController) scheduleAndBuildNewFailoverReservation(
@@ -293,51 +289,92 @@ func (c *FailoverReservationController) scheduleAndBuildNewFailoverReservation(
 
 	logger := LoggerFromContext(ctx)
 
-	// Get potential hypervisors from scheduler using the reservation spec resources
-	// (which may be sized to the LargestFlavor from the flavor group)
 	newResOpts := DefaultFailoverOptions
 	newResOpts.LockReservations = true
-	validHypervisors, err := c.queryHypervisorsFromScheduler(ctx, vm, allHypervisors, PipelineNewFailoverReservation, resSpec, api.ReserveForFailoverIntent, newResOpts)
+	schedReq, err := buildFailoverPlacementRequest(vm, allHypervisors, PipelineNewFailoverReservation, api.ReserveForFailoverIntent, newResOpts, resSpec)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get potential hypervisors for VM: %w", err)
+		logger.V(1).Info("no eligible hypervisors for failover reservation", "vmCurrentHypervisor", vm.CurrentHypervisor)
+		return nil, err
 	}
 
-	// Iterate through scheduler-returned hypervisors to find one that passes eligibility constraints
-	var selectedHypervisor string
-	for _, candidateHypervisor := range validHypervisors {
-		// Skip hypervisors that already had a new reservation created in this reconcile cycle
-		if c.Config.LimitOneNewReservationPerHypervisor && excludeHypervisors[candidateHypervisor] {
-			logger.V(1).Info("skipping hypervisor (already has new reservation this cycle)",
-				"vmUUID", vm.UUID, "hypervisor", candidateHypervisor)
-			continue
-		}
-		// Check if the VM can create a new reservation on this hypervisor
-		hypotheticalRes := v1alpha1.Reservation{
-			Status: v1alpha1.ReservationStatus{
-				Host: candidateHypervisor,
-				// Empty FailoverReservation status - new reservation has no allocations
-			},
-		}
-		// todo we should update the API to not create a partial reservation object here
-		if IsVMEligibleForReservation(vm, hypotheticalRes, failoverReservations) {
-			selectedHypervisor = candidateHypervisor
-			logger.V(1).Info("VM can create new reservation on hypervisor", "vmUUID", vm.UUID, "hypervisor", candidateHypervisor)
-			break
-		}
-	}
-
-	if selectedHypervisor == "" {
-		logger.V(1).Info("no eligible hypervisors after constraint checking", "vmUUID", vm.UUID, "schedulerReturnedCount", len(validHypervisors))
-		return nil, fmt.Errorf("no eligible hypervisors after constraint checking (scheduler returned %d hypervisors, all rejected)", len(validHypervisors))
-	}
-
-	logger.V(1).Info("scheduler selected hypervisor for failover reservation",
+	logger.V(1).Info("scheduling failover reservation",
 		"vmUUID", vm.UUID,
-		"selectedHypervisor", selectedHypervisor,
-		"allReturnedHypervisors", validHypervisors)
+		"pipeline", PipelineNewFailoverReservation,
+		"eligibleHypervisors", len(schedReq.Hosts),
+		"ignoreHypervisors", schedReq.IgnoreHosts)
 
-	// Build the failover reservation using the same reservation spec resources
-	reservation := newFailoverReservation(ctx, vm, selectedHypervisor, c.Config.Creator, resSpec)
+	// createdRes is set by the PostHook on success; Run holds the lock across the
+	// host-selection, in-memory build, and CRD write so no other scheduler run
+	// can observe a stale view of reservation capacity between those steps.
+	var createdRes *v1alpha1.Reservation
+	postHook := func(postCtx context.Context, _ compute.PlacementRequest, result compute.PlacementResult, runErr error) error {
+		if runErr != nil {
+			logger.Error(runErr, "failed to schedule failover reservation", "vmUUID", vm.UUID, "pipeline", PipelineNewFailoverReservation)
+			return fmt.Errorf("failed to schedule failover reservation: %w", runErr)
+		}
 
-	return reservation, nil
+		logger.V(1).Info("scheduler returned hypervisors for failover reservation",
+			"vmUUID", vm.UUID,
+			"pipeline", PipelineNewFailoverReservation,
+			"eligibleHypervisors", len(schedReq.Hosts),
+			"ignoreHypervisors", schedReq.IgnoreHosts,
+			"returnedHypervisors", result.OrderedHosts)
+
+		// Iterate through scheduler-returned hypervisors to find one that passes eligibility constraints.
+		var selectedHypervisor string
+		for _, candidateHypervisor := range result.OrderedHosts {
+			// Skip hypervisors that already had a new reservation created in this reconcile cycle.
+			if c.Config.LimitOneNewReservationPerHypervisor && excludeHypervisors[candidateHypervisor] {
+				logger.V(1).Info("skipping hypervisor (already has new reservation this cycle)",
+					"vmUUID", vm.UUID, "hypervisor", candidateHypervisor)
+				continue
+			}
+			// Check if the VM can create a new reservation on this hypervisor.
+			hypotheticalRes := v1alpha1.Reservation{
+				Status: v1alpha1.ReservationStatus{
+					Host: candidateHypervisor,
+					// Empty FailoverReservation status - new reservation has no allocations
+				},
+			}
+			// todo we should update the API to not create a partial reservation object here
+			if IsVMEligibleForReservation(vm, hypotheticalRes, failoverReservations) {
+				selectedHypervisor = candidateHypervisor
+				logger.V(1).Info("VM can create new reservation on hypervisor", "vmUUID", vm.UUID, "hypervisor", candidateHypervisor)
+				break
+			}
+		}
+		if selectedHypervisor == "" {
+			logger.V(1).Info("no eligible hypervisors after constraint checking", "vmUUID", vm.UUID, "schedulerReturnedCount", len(result.OrderedHosts))
+			return fmt.Errorf("no eligible hypervisors after constraint checking (scheduler returned %d hypervisors, all rejected)", len(result.OrderedHosts))
+		}
+
+		logger.V(1).Info("scheduler selected hypervisor for failover reservation",
+			"vmUUID", vm.UUID,
+			"selectedHypervisor", selectedHypervisor,
+			"allReturnedHypervisors", result.OrderedHosts)
+
+		// Build and persist the reservation under the scheduling lock so no
+		// concurrent run can place a VM on the same host before we write.
+		newRes := newFailoverReservation(postCtx, vm, selectedHypervisor, c.Config.Creator, resSpec)
+		savedStatus := newRes.Status.DeepCopy()
+		if err := c.Create(postCtx, newRes); err != nil {
+			return fmt.Errorf("failed to create failover reservation: %w", err)
+		}
+		newRes.Status = *savedStatus
+		if err := c.patchReservationStatus(postCtx, newRes); err != nil {
+			logger.V(1).Info("failed to update failover reservation status", "error", err, "reservationName", newRes.Name, "status", newRes.Status)
+		} else {
+			logger.V(1).Info("successfully updated failover reservation status",
+				"reservationName", newRes.Name,
+				"host", newRes.Status.Host,
+				"allocations", newRes.Status.FailoverReservation.Allocations)
+		}
+		createdRes = newRes
+		return nil
+	}
+
+	if _, err := c.Scheduler.Run(ctx, schedReq, nil, postHook); err != nil {
+		return nil, err
+	}
+	return createdRes, nil
 }
