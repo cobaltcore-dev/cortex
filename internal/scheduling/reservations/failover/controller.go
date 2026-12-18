@@ -697,6 +697,25 @@ func (c *FailoverReservationController) reconcileCreateAndAssignReservations(
 				break
 			}
 
+			savedStatus := newRes.Status.DeepCopy()
+
+			if err := c.Create(vmCtx, newRes); err != nil {
+				vmLogger.Error(err, "failed to create failover reservation", "reservationName", newRes.Name)
+				vmFailed++
+				break
+			}
+
+			newRes.Status = *savedStatus
+
+			if err := c.patchReservationStatus(vmCtx, newRes); err != nil {
+				vmLogger.V(1).Info("failed to update failover reservation status", "error", err, "reservationName", newRes.Name, "status", newRes.Status)
+			} else {
+				vmLogger.V(1).Info("successfully updated failover reservation status",
+					"reservationName", newRes.Name,
+					"host", newRes.Status.Host,
+					"allocations", newRes.Status.FailoverReservation.Allocations)
+			}
+
 			vmCreated++
 			failoverReservations = append(failoverReservations, *newRes)
 			excludeHypervisors[newRes.Status.Host] = true
