@@ -291,14 +291,14 @@ func (r *CommittedResourceController) reconcileCommitted(ctx context.Context, lo
 	}
 	if anyFailed {
 		if cr.Spec.AllowRejection {
-			logger.Info("committed placement failed, rolling back to accepted spec", "reason", failReason, "firstSlotReason", firstSlotReason, "slotsReady", readySlots, "slotsTotal", result.TotalSlots, "failedSlots", failedSlots)
+			logger.Info("committed placement failed, rolling back to accepted spec", "reason", failReason, "firstSlotReason", firstSlotReason, "flavor", cr.Spec.FlavorGroupName, "slotsReady", readySlots, "slotsTotal", result.TotalSlots, "failedSlots", failedSlots)
 			if rollbackErr := r.rollbackToAccepted(ctx, logger, cr); rollbackErr != nil {
 				return ctrl.Result{}, rollbackErr
 			}
 			return ctrl.Result{}, r.setNotReady(ctx, cr, v1alpha1.CommittedResourceReasonRejected, failReason)
 		}
 		delay := r.retryDelay(cr)
-		logger.Info("committed placement failed, will retry", "reason", failReason, "firstSlotReason", firstSlotReason, "slotsReady", readySlots, "slotsTotal", result.TotalSlots, "failedSlots", failedSlots, "requeueAfter", delay)
+		logger.Info("committed placement failed, will retry", "reason", failReason, "firstSlotReason", firstSlotReason, "flavor", cr.Spec.FlavorGroupName, "slotsReady", readySlots, "slotsTotal", result.TotalSlots, "failedSlots", failedSlots, "requeueAfter", delay)
 		if setErr := r.setNotReadyRetry(ctx, cr, failReason); setErr != nil {
 			logger.V(1).Info("status update failed after placement failure, will be corrected on next reconcile", "err", setErr)
 		}
@@ -331,9 +331,8 @@ func (r *CommittedResourceController) reconcileCommitted(ctx context.Context, lo
 		)
 		return ctrl.Result{RequeueAfter: 1 * time.Second}, nil
 	}
-	// run allocation improvement pass on the confirmed CR's slot set
-	if r.VMSource != nil && r.Conf.AllocationImprovementInterval.Duration > 0 {
-		interval := r.Conf.AllocationImprovementInterval.Duration
+	// run allocation improvement pass on the confirmed CR's slot set (zero interval disables it).
+	if interval := r.Conf.AllocationImprovementInterval.Duration; interval > 0 && r.VMSource != nil {
 		if latest.Status.LastAllocationImprovementAt != nil {
 			if elapsed := time.Since(latest.Status.LastAllocationImprovementAt.Time); elapsed < interval {
 				remaining := interval - elapsed
@@ -348,31 +347,11 @@ func (r *CommittedResourceController) reconcileCommitted(ctx context.Context, lo
 		if patchErr := r.Status().Patch(ctx, &latest, client.MergeFrom(old)); patchErr != nil {
 			logger.Error(patchErr, "failed to patch LastAllocationImprovementAt")
 		}
-		totalAllocMB, improveErr := improveSlotAllocations(ctx, &latest, r.Client, r.Scheme, r.VMSource, logger)
-		if improveErr != nil {
+		// Improvement pass only annotates; UsedResources stays confirmed-only and is refreshed
+		// above once the res controller confirms the annotations and re-enqueues this CR.
+		if improveErr := improveSlotAllocations(ctx, &latest, r.Client, r.Scheme, r.VMSource, logger); improveErr != nil {
 			// Non-fatal: improvement pass failure should not prevent the CR from staying Accepted.
 			logger.Error(improveErr, "allocation improvement pass failed")
-		}
-		// Update UsedResources with total allocated memory from the improvement pass.
-		if improveErr == nil {
-			{
-				schedOld := latest.DeepCopy()
-				if latest.Status.Scheduling == nil {
-					latest.Status.Scheduling = &v1alpha1.SchedulingStatus{}
-				}
-				if latest.Status.Scheduling.UsedResources == nil {
-					latest.Status.Scheduling.UsedResources = make(map[string]resource.Quantity)
-				}
-				newQ := mbToQuantity(totalAllocMB)
-				if prev, ok := latest.Status.Scheduling.UsedResources["memory"]; !ok || !prev.Equal(newQ) {
-					latest.Status.Scheduling.UsedResources["memory"] = newQ
-					latest.Status.StatusSummary = computeStatusSummary(latest.Spec, latest.Status, time.Now())
-					logger.V(1).Info("scheduling usedResources changed after improvement pass, patching", "allocatedMB", totalAllocMB)
-					if patchErr := r.Status().Patch(ctx, &latest, client.MergeFrom(schedOld)); patchErr != nil {
-						logger.Error(patchErr, "failed to patch UsedResources in scheduling status")
-					}
-				}
-			}
 		}
 	}
 	return ctrl.Result{}, nil

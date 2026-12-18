@@ -302,8 +302,10 @@ func TestCRIntegration(t *testing.T) {
 				if res.Spec.CommittedResourceReservation == nil {
 					t.Fatal("CommittedResourceReservation is nil")
 				}
-				if res.Annotations[v1alpha1.AnnotationCandidateAllocation] != "vm-payg-1" {
-					t.Errorf("expected annotation %s=vm-payg-1, got %q", v1alpha1.AnnotationCandidateAllocation, res.Annotations[v1alpha1.AnnotationCandidateAllocation])
+				if res.Annotations[v1alpha1.AnnotationCandidateAllocation] != "" {
+					// The host-local pass pre-allocated the PAYG VM via the candidate annotation;
+					// the reservation controller clears it after processing (one-shot proposal).
+					t.Errorf("expected candidate annotation cleared after processing, got %q", res.Annotations[v1alpha1.AnnotationCandidateAllocation])
 				}
 			},
 		},
@@ -408,7 +410,7 @@ type intgEnv struct {
 	k8sClient     client.Client
 	crController  *commitments.CommittedResourceController
 	resController *commitments.CommitmentReservationController
-	hvController  *commitments.HostOversubscriptionController
+	hvController  *commitments.HostReservationController
 }
 
 // Field paths must match the indexes used by the commitments controllers.
@@ -512,18 +514,20 @@ func newIntgEnv(t *testing.T, initialObjects []client.Object, schedulerFn intgSc
 		Scheduler: newIntgScheduler(schedulerFn),
 		VMSource:  vmSource,
 		Conf: commitments.ReservationControllerConfig{
-			RequeueIntervalActive:                     metav1.Duration{Duration: 5 * time.Minute},
-			EnableOversubscriptionCheck:               true,
-			EnableOversubscriptionReservationEviction: true,
+			RequeueIntervalActive:                                metav1.Duration{Duration: 5 * time.Minute},
+			EnableHostLocalOversubscriptionCheck:                 true,
+			EnableHostLocalOversubscriptionCrReservationEviction: true,
+			EnableHostLocalAllocationImprovement:                 vmSource != nil,
 		},
 	}
 	if err := resCtrl.Init(context.Background(), resCtrl.Conf); err != nil {
 		t.Fatalf("resCtrl.Init: %v", err)
 	}
-	hvCtrl := &commitments.HostOversubscriptionController{
-		Client:  k8sClient,
-		Monitor: &monitor,
-		Conf:    resCtrl.Conf,
+	hvCtrl := &commitments.HostReservationController{
+		Client:   k8sClient,
+		Monitor:  &monitor,
+		Conf:     resCtrl.Conf,
+		VMSource: vmSource,
 	}
 	return &intgEnv{k8sClient: k8sClient, crController: crCtrl, resController: resCtrl, hvController: hvCtrl}
 }
@@ -671,6 +675,33 @@ func intgDriveToTerminal(t *testing.T, env *intgEnv, crNames []string) {
 			env.resController.Reconcile(ctx, req) //nolint:errcheck
 		}
 
+		// Pass 2b: Host-local annotation pass — annotates placed CR slots so the
+		// reservation controller can confirm VMs into Status.Allocation.
+		// Re-list to pick up Status.Host set by Pass 2 (the initial resList predates that update).
+		var placedList v1alpha1.ReservationList
+		env.k8sClient.List(ctx, &placedList, client.MatchingLabels{ //nolint:errcheck
+			v1alpha1.LabelReservationType: v1alpha1.ReservationTypeLabelCommittedResource,
+		})
+		hosts := map[string]struct{}{}
+		for _, res := range placedList.Items {
+			if res.Status.Host != "" {
+				hosts[res.Status.Host] = struct{}{}
+			}
+		}
+		for host := range hosts {
+			env.hvController.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: host}}) //nolint:errcheck
+		}
+		// One more reservation pass to confirm annotations written by the host-local pass.
+		// Re-list to pick up annotations just written by Pass 2b.
+		var annotatedList v1alpha1.ReservationList
+		env.k8sClient.List(ctx, &annotatedList, client.MatchingLabels{ //nolint:errcheck
+			v1alpha1.LabelReservationType: v1alpha1.ReservationTypeLabelCommittedResource,
+		})
+		for _, res := range annotatedList.Items {
+			req := ctrl.Request{NamespacedName: types.NamespacedName{Name: res.Name}}
+			env.resController.Reconcile(ctx, req) //nolint:errcheck
+		}
+
 		// Pass 3: CR controller picks up Reservation outcomes.
 		for _, name := range crNames {
 			var cr v1alpha1.CommittedResource
@@ -774,6 +805,7 @@ func intgHypervisor(name string) *hv1.Hypervisor {
 }
 
 // intgHypervisorWithAZ returns a Hypervisor in the given AZ with optional active instances.
+// Ready=True is set so the HostReservationController does not skip the annotation pass.
 func intgHypervisorWithAZ(name, az string, instanceIDs ...string) *hv1.Hypervisor {
 	instances := make([]hv1.Instance, len(instanceIDs))
 	for i, id := range instanceIDs {
@@ -784,7 +816,15 @@ func intgHypervisorWithAZ(name, az string, instanceIDs ...string) *hv1.Hyperviso
 			Name:   name,
 			Labels: map[string]string{"topology.kubernetes.io/zone": az},
 		},
-		Status: hv1.HypervisorStatus{Instances: instances},
+		Status: hv1.HypervisorStatus{
+			Instances: instances,
+			Conditions: []metav1.Condition{{
+				Type:               hv1.ConditionTypeReady,
+				Status:             metav1.ConditionTrue,
+				Reason:             hv1.ConditionReasonReadyReady,
+				LastTransitionTime: metav1.Now(),
+			}},
+		},
 	}
 }
 
@@ -1374,7 +1414,7 @@ func TestCROversubscriptionRemediation(t *testing.T) {
 
 	// Shorten the configured intervals instead of mutating private controller state.
 	env.hvController.Conf.OversubscriptionGracePeriod = metav1.Duration{Duration: time.Nanosecond}
-	env.hvController.Conf.OversubscriptionMinCheckInterval = metav1.Duration{Duration: time.Nanosecond}
+	env.hvController.Conf.HostLocalAllocationMinReconcileInterval = metav1.Duration{Duration: time.Nanosecond}
 	resolved := false
 	for range 25 {
 		if result := env.reconcileHV(t, "host-1"); result.RequeueAfter == 0 {

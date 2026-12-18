@@ -273,7 +273,7 @@ func (m *ReservationManager) ApplyCommitmentState(
 					slotMemoryBytes = deltaMemoryBytes
 				}
 				slotMemoryMB := uint64(slotMemoryBytes) / (1024 * 1024)
-				reservation, err := newPaygReservation(desiredState, candidate, slotMemoryMB, candidate.RemainingCPUCores(), flavorGroup, creator, m.cfg.OwnerObject, m.Scheme())
+				reservation, err := newPaygSizedReservation(desiredState, candidate, slotMemoryMB, candidate.RemainingCPUCores(), flavorGroup, creator, m.cfg.OwnerObject, m.Scheme())
 				if err != nil {
 					return result, fmt.Errorf("failed to set owner reference on PAYG reservation slot: %w", err)
 				}
@@ -534,12 +534,12 @@ func (m *ReservationManager) newReservation(
 	return reservation, nil
 }
 
-// newPaygReservation creates a Reservation pre-populated with a PAYG VM.
+// newPaygSizedReservation creates a Reservation sized to a PAYG VM candidate and placed on its host.
 // The slot uses the candidate's exact flavor name and the given slotMemoryMB (which may be
 // less than candidate.MemoryMB when the remaining CR delta is smaller than the VM's memory).
 // CPU is sized proportionally to the memory fraction, capped at availableCPU (the VM's
 // remaining CPU cores after prior allocations).
-func newPaygReservation(
+func newPaygSizedReservation(
 	state *CommitmentState,
 	candidate PAYGCandidate,
 	slotMemoryMB uint64,
@@ -610,8 +610,7 @@ func newPaygReservation(
 				v1alpha1.LabelCommitmentID:    state.CommitmentUUID,
 			},
 			Annotations: map[string]string{
-				v1alpha1.AnnotationCreatorRequestID:    state.CreatorRequestID,
-				v1alpha1.AnnotationCandidateAllocation: candidate.VMID,
+				v1alpha1.AnnotationCreatorRequestID: state.CreatorRequestID,
 			},
 		},
 		Spec: spec,

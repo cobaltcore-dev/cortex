@@ -283,13 +283,15 @@ cortex-scheduling-controllers:
       # How long to wait after detecting host over-subscription before evicting reservation slots.
       # Gives other controllers (e.g. failover) time to self-heal.
       oversubscriptionGracePeriod: "3m"
-      # Minimum time between consecutive over-subscription checks for the same host.
-      # Should be shorter than oversubscriptionGracePeriod.
-      oversubscriptionMinCheckInterval: "1m"
       # Enable host over-subscription detection
-      enableOversubscriptionCheck: true
+      enableHostLocalOversubscriptionCheck: true
       # When false, violations are detected and exposed via metrics but no slots are evicted.
-      enableOversubscriptionReservationEviction: true
+      enableHostLocalOversubscriptionCrReservationEviction: true
+      # Reactive host-local allocation pass: when a VM arrives on (or leaves) a host, annotate the
+      # best-fit matching CR reservation on that host (with that VM)
+      enableHostLocalAllocationImprovement: true
+      # Minimum time between consecutive host-local reconciliations for updating reservation allocation and overload checks
+      hostLocalAllocationMinReconcileInterval: 10s
       # URL of the nova external scheduler API for placement decisions
       schedulerURL: "http://localhost:8080/scheduler/nova/external"
       # Keystone credentials used to resolve domain IDs to domain names for the
@@ -306,7 +308,8 @@ cortex-scheduling-controllers:
       requeueIntervalRetry: "1m"
       # Maximum back-off interval cap for the exponential retry delay
       maxRequeueInterval: "30m"
-      # How often the reconciler re-runs for allocation remapping which includes payg VM scans, reservation slot re-sizing
+      # How often the reconciler re-runs for allocation remapping which includes payg VM scans,
+      # reservation slot re-sizing. A zero value (e.g. "0s") disables the periodic improvement pass.
       allocationsResizingReconcileInterval: "120m"
       # Pause between consecutive Reservation CRD creates to spread scheduler load; 0 disables
       slotCreationDelay: "0ms"

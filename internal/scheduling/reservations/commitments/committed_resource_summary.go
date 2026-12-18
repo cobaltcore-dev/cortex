@@ -9,7 +9,9 @@ import (
 	"time"
 
 	"github.com/cobaltcore-dev/cortex/api/v1alpha1"
+	hv1 "github.com/cobaltcore-dev/openstack-hypervisor-operator/api/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/resource"
 )
 
 // computeStatusSummary produces a compact human-readable summary of the committed resource's
@@ -113,6 +115,45 @@ func buildSpecDiff(spec v1alpha1.CommittedResourceSpec, accepted *v1alpha1.Commi
 		diffs = append(diffs, fmt.Sprintf("type %s→%s", accepted.ResourceType, spec.ResourceType))
 	}
 	return strings.Join(diffs, "; ")
+}
+
+// computeAllocationSummary produces a compact human-readable summary of a slot's current allocation
+// for the kubectl wide view.
+//
+// Format: "N VMs · cpu:X · mem:YGi · Z% mem"
+// Returns "" when allocation is empty.
+func computeAllocationSummary(allocation map[string]v1alpha1.CommittedResourceAllocation, slotMem resource.Quantity) string {
+	if len(allocation) == 0 {
+		return ""
+	}
+
+	var totalCPU, totalMem resource.Quantity
+	for _, alloc := range allocation {
+		if q, ok := alloc.Resources[hv1.ResourceCPU]; ok {
+			totalCPU.Add(q)
+		}
+		if q, ok := alloc.Resources[hv1.ResourceMemory]; ok {
+			totalMem.Add(q)
+		}
+	}
+
+	vmWord := "VMs"
+	if len(allocation) == 1 {
+		vmWord = "VM"
+	}
+
+	parts := []string{
+		fmt.Sprintf("%d %s", len(allocation), vmWord),
+		"cpu:" + totalCPU.String(),
+		"mem:" + totalMem.String(),
+	}
+
+	if slotMem.Value() > 0 {
+		pct := 100 * totalMem.Value() / slotMem.Value()
+		parts = append(parts, fmt.Sprintf("%d%% mem", pct))
+	}
+
+	return strings.Join(parts, " · ")
 }
 
 // formatRemaining formats a positive duration as a compact two-unit string,

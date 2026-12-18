@@ -164,34 +164,3 @@ func ReservationRemainingMemory(res v1alpha1.Reservation) int64 {
 	}
 	return remaining
 }
-
-// PickSlot selects the best reservation slot for a new VM.
-// A slot is usable if it has any remaining memory (overfill is allowed: the VM
-// may exceed the slot's remaining capacity, with the overflow covered by the
-// host's free capacity which the pipeline already verified).
-// Selection: maximise coverage (min(remMem, vmMemoryBytes)), tiebreak by
-// smallest remaining memory (tightest fit), then reservation name.
-// Returns the slot name, or "" if no slot has any remaining memory.
-func PickSlot(candidates []v1alpha1.Reservation, vmMemoryBytes int64) string {
-	bestName := ""
-	var bestCoverage, bestRemMem int64
-
-	for _, res := range candidates {
-		remMem := ReservationRemainingMemory(res)
-		if remMem <= 0 {
-			continue
-		}
-		coverage := min(remMem, vmMemoryBytes)
-
-		if bestName == "" ||
-			coverage > bestCoverage ||
-			(coverage == bestCoverage && remMem < bestRemMem) ||
-			(coverage == bestCoverage && remMem == bestRemMem && res.Name < bestName) {
-			bestName = res.Name
-			bestCoverage = coverage
-			bestRemMem = remMem
-		}
-	}
-
-	return bestName
-}

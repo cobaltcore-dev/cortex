@@ -167,6 +167,7 @@ func (r *CommitmentReservationController) reconcileEvicted(ctx context.Context, 
 	res.Status.Host = ""
 	if res.Status.CommittedResourceReservation != nil {
 		res.Status.CommittedResourceReservation.Allocation = nil
+		res.Status.CommittedResourceReservation.AllocationSummary = ""
 	}
 	meta.SetStatusCondition(&res.Status.Conditions, metav1.Condition{
 		Type:               v1alpha1.ReservationConditionReady,
@@ -355,13 +356,33 @@ func (r *CommitmentReservationController) reconcileUnplaced(ctx context.Context,
 		},
 	}
 
-	out, err := r.Scheduler.Run(ctx, schedReq, nil, nil)
+	var placedHost string
+	post := func(ctx context.Context, req sched.PlacementRequest, result sched.PlacementResult, runErr error) error {
+		if runErr != nil {
+			return runErr
+		}
+		if len(result.OrderedHosts) == 0 {
+			return nil // caller checks placedHost == "" to detect this
+		}
+		placedHost = result.OrderedHosts[0]
+		old := res.DeepCopy()
+		res.Spec.TargetHost = placedHost
+		return r.Patch(ctx, res, client.MergeFrom(old))
+	}
+	_, err = r.Scheduler.Run(ctx, schedReq, nil, post)
 	if err != nil {
-		logger.Error(err, "failed to schedule reservation")
+		if placedHost != "" {
+			if client.IgnoreNotFound(err) == nil {
+				return ctrl.Result{}, nil
+			}
+			logger.Error(err, "failed to patch reservation spec")
+		} else {
+			logger.Error(err, "failed to schedule reservation")
+		}
 		return ctrl.Result{}, err
 	}
 
-	if len(out.OrderedHosts) == 0 {
+	if placedHost == "" {
 		logger.Info("no hosts found for reservation, will retry", "reservation", res.Name, "flavorName", resourceName)
 		old := res.DeepCopy()
 		meta.SetStatusCondition(&res.Status.Conditions, metav1.Condition{
@@ -382,21 +403,10 @@ func (r *CommitmentReservationController) reconcileUnplaced(ctx context.Context,
 		return ctrl.Result{}, fmt.Errorf("no hosts found for reservation %s (flavor %s)", res.Name, resourceName)
 	}
 
-	// Update the reservation Spec with the found host (idx 0)
+	// Spec.TargetHost was set inside the PostHook, under the scheduling lock.
 	// Only update Spec here - the Status will be synced in the next reconcile cycle
 	// This avoids race conditions from doing two patches in one reconcile
-	host := out.OrderedHosts[0]
-	logger.Info("found host for reservation", "host", host, "flavorName", resourceName)
-
-	old := res.DeepCopy()
-	res.Spec.TargetHost = host
-	if err := r.Patch(ctx, res, client.MergeFrom(old)); err != nil {
-		if client.IgnoreNotFound(err) != nil {
-			logger.Error(err, "failed to patch reservation spec")
-			return ctrl.Result{}, err
-		}
-		return ctrl.Result{}, nil
-	}
+	logger.Info("found host for reservation", "host", placedHost, "flavorName", resourceName)
 
 	return ctrl.Result{}, nil
 }
@@ -529,22 +539,39 @@ func (r *CommitmentReservationController) reconcileAllocations(ctx context.Conte
 		}
 	}
 
-	// Single status patch.
+	// Single status patch. Skip it when allocations have not changed
 	old := res.DeepCopy()
-	// Skip the status patch when allocations have not changed.
 	if apiequality.Semantic.DeepEqual(res.Status.CommittedResourceReservation.Allocation, newStatusAllocations) {
 		logger.V(1).Info("reconciled allocations, nothing has changed")
-		return nil
-	}
-	res.Status.CommittedResourceReservation.Allocation = newStatusAllocations
-	if err := r.Status().Patch(ctx, res, client.MergeFrom(old)); err != nil {
-		if client.IgnoreNotFound(err) == nil {
-			logger.Info("reservation not found, nothing to patch, probably deleted in the meantime", "reservation", res.Name)
-			return nil
+	} else {
+		res.Status.CommittedResourceReservation.Allocation = newStatusAllocations
+		res.Status.CommittedResourceReservation.AllocationSummary = computeAllocationSummary(
+			newStatusAllocations, res.Spec.Resources[hv1.ResourceMemory],
+		)
+		if err := r.Status().Patch(ctx, res, client.MergeFrom(old)); err != nil {
+			if client.IgnoreNotFound(err) == nil {
+				logger.Info("reservation not found, nothing to patch, probably deleted in the meantime", "reservation", res.Name)
+				return nil
+			}
+			return fmt.Errorf("failed to patch reservation status: %w", err)
 		}
-		return fmt.Errorf("failed to patch reservation status: %w", err)
+		logger.V(1).Info("reconciled allocations", "remainingSpare", remainingSpare, "statusAllocations", len(newStatusAllocations))
 	}
-	logger.V(1).Info("reconciled allocations", "remainingSpare", remainingSpare, "statusAllocations", len(newStatusAllocations))
+
+	// Clear the candidate annotation after processing — always when present, regardless of whether it was used/confirmed
+	// This keeps the annotation trigger working, even for the very same VM being proposed
+	if _, ok := res.Annotations[v1alpha1.AnnotationCandidateAllocation]; ok {
+		metaOld := res.DeepCopy()
+		delete(res.Annotations, v1alpha1.AnnotationCandidateAllocation)
+		if err := r.Patch(ctx, res, client.MergeFrom(metaOld)); err != nil {
+			if client.IgnoreNotFound(err) == nil {
+				logger.Info("reservation not found, nothing to patch, probably deleted in the meantime", "reservation", res.Name)
+				return nil
+			}
+			return fmt.Errorf("failed to clear candidate allocation annotation: %w", err)
+		}
+		logger.V(1).Info("cleared candidate allocation annotation", "reservation", res.Name)
+	}
 	return nil
 }
 
@@ -737,11 +764,21 @@ var commitmentReservationPredicate = predicate.Funcs{
 		return res.Spec.Type == v1alpha1.ReservationTypeCommittedResource
 	},
 	UpdateFunc: func(e event.UpdateEvent) bool {
-		res, ok := e.ObjectNew.(*v1alpha1.Reservation)
+		newRes, ok := e.ObjectNew.(*v1alpha1.Reservation)
+		if !ok || newRes.Spec.Type != v1alpha1.ReservationTypeCommittedResource {
+			return false
+		}
+		oldRes, ok := e.ObjectOld.(*v1alpha1.Reservation)
 		if !ok {
 			return false
 		}
-		return res.Spec.Type == v1alpha1.ReservationTypeCommittedResource
+		// only setting the annotation to some new value (and not clearing it) triggers
+		oldAnn := oldRes.Annotations[v1alpha1.AnnotationCandidateAllocation]
+		newAnn := newRes.Annotations[v1alpha1.AnnotationCandidateAllocation]
+		if oldAnn == newAnn {
+			return true
+		}
+		return newAnn != ""
 	},
 	DeleteFunc: func(e event.DeleteEvent) bool {
 		res, ok := e.Object.(*v1alpha1.Reservation)

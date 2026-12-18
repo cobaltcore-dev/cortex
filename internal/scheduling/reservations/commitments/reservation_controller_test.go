@@ -56,6 +56,23 @@ func newMockScheduler(hosts []string) *sched.Placement {
 	return sched.NewPlacement(fakePipelineProvider{hosts: hosts}, fakeGatherer{})
 }
 
+// errorPipeline is a pipeline that always returns an error.
+type errorPipeline struct{ err error }
+
+func (p errorPipeline) Run(sched.PlacementRequest) (sched.PlacementResult, error) {
+	return sched.PlacementResult{}, p.err
+}
+
+type errorPipelineProvider struct{ err error }
+
+func (f errorPipelineProvider) GetPipeline(string) (lib.FilterWeigherPipeline[sched.PlacementRequest], bool) {
+	return errorPipeline(f), true
+}
+
+func newErrMockScheduler(err error) *sched.Placement {
+	return sched.NewPlacement(errorPipelineProvider{err: err}, fakeGatherer{})
+}
+
 // mockDomainResolver is a test double for DomainResolver.
 type mockDomainResolver struct {
 	// names maps domainID → name returned on success.
@@ -276,6 +293,17 @@ func TestReconcileAllocations(t *testing.T) {
 			},
 			wantAllocKeys: []string{"vm-new-candidate"},
 			wantObjectRef: map[string]string{"vm-new-candidate": "vm-new-candidate"},
+			// (a) candidate confirmed into allocation → annotation must be cleared afterwards.
+			extraCheck: func(t *testing.T, k8sClient client.Client) {
+				t.Helper()
+				var updated v1alpha1.Reservation
+				if err := k8sClient.Get(context.Background(), client.ObjectKey{Name: "res-candidate"}, &updated); err != nil {
+					t.Fatalf("get res-candidate: %v", err)
+				}
+				if _, ok := updated.Annotations[v1alpha1.AnnotationCandidateAllocation]; ok {
+					t.Errorf("candidate annotation should be cleared after confirmation, still present")
+				}
+			},
 		},
 		{
 			// S02: min taken per resource dimension; slot caps cpu even though VM has more.
@@ -340,6 +368,18 @@ func TestReconcileAllocations(t *testing.T) {
 			}),
 			vms:            map[string]*reservations.VM{"vm-wrong-host": memVM("vm-wrong-host", "host-2", 8)},
 			wantAbsentKeys: []string{"vm-wrong-host"},
+			// (b) candidate present but NOT confirmable (wrong host) → annotation still cleared,
+			// even though allocations did not change (exercises the "nothing changed" path).
+			extraCheck: func(t *testing.T, k8sClient client.Client) {
+				t.Helper()
+				var updated v1alpha1.Reservation
+				if err := k8sClient.Get(context.Background(), client.ObjectKey{Name: "slot-a"}, &updated); err != nil {
+					t.Fatalf("get slot-a: %v", err)
+				}
+				if _, ok := updated.Annotations[v1alpha1.AnnotationCandidateAllocation]; ok {
+					t.Errorf("candidate annotation should be cleared even when not confirmed, still present")
+				}
+			},
 		},
 		{
 			// S05: Previously confirmed VM disappears from VMSource — removed.
@@ -1115,6 +1155,67 @@ func TestHvCapacityChangePredicate(t *testing.T) {
 	}
 }
 
+func TestCommitmentReservationPredicate(t *testing.T) {
+	crRes := func(ann string, mutate func(*v1alpha1.Reservation)) *v1alpha1.Reservation {
+		r := &v1alpha1.Reservation{
+			Spec: v1alpha1.ReservationSpec{Type: v1alpha1.ReservationTypeCommittedResource},
+		}
+		if ann != "" {
+			r.Annotations = map[string]string{v1alpha1.AnnotationCandidateAllocation: ann}
+		}
+		if mutate != nil {
+			mutate(r)
+		}
+		return r
+	}
+
+	tests := []struct {
+		name     string
+		old      *v1alpha1.Reservation
+		new      *v1alpha1.Reservation
+		wantFire bool
+	}{
+		{"candidate set → empty (our own clear) → skip", crRes("vm-a", nil), crRes("", nil), false},
+		{"candidate empty → set (proposal) → fire", crRes("", nil), crRes("vm-a", nil), true},
+		{"candidate set → different (re-proposal) → fire", crRes("vm-a", nil), crRes("vm-b", nil), true},
+		{
+			name: "annotation unchanged, other field changed → fire",
+			old:  crRes("vm-a", nil),
+			new: crRes("vm-a", func(r *v1alpha1.Reservation) {
+				r.Spec.Resources = map[hv1.ResourceName]resource.Quantity{hv1.ResourceMemory: testGiB(8)}
+			}),
+			wantFire: true,
+		},
+		{
+			name:     "non-CR type → skip",
+			old:      crRes("", func(r *v1alpha1.Reservation) { r.Spec.Type = v1alpha1.ReservationTypeFailover }),
+			new:      crRes("vm-a", func(r *v1alpha1.Reservation) { r.Spec.Type = v1alpha1.ReservationTypeFailover }),
+			wantFire: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := commitmentReservationPredicate.UpdateFunc(event.UpdateEvent{
+				ObjectOld: tt.old,
+				ObjectNew: tt.new,
+			})
+			if got != tt.wantFire {
+				t.Errorf("commitmentReservationPredicate.UpdateFunc = %v, want %v", got, tt.wantFire)
+			}
+		})
+	}
+
+	// CreateFunc/DeleteFunc fire for a CR reservation.
+	crReservation := crRes("", nil)
+	if !commitmentReservationPredicate.CreateFunc(event.CreateEvent{Object: crReservation}) {
+		t.Errorf("CreateFunc = false, want true for CR reservation")
+	}
+	if !commitmentReservationPredicate.DeleteFunc(event.DeleteEvent{Object: crReservation}) {
+		t.Errorf("DeleteFunc = false, want true for CR reservation")
+	}
+}
+
 func TestReconcile_RevokesReadyWhenTargetHostCleared(t *testing.T) {
 	scheme := newCRTestScheme(t)
 
@@ -1175,6 +1276,78 @@ func TestReconcile_RevokesReadyWhenTargetHostCleared(t *testing.T) {
 	}
 	if cond != nil && cond.Reason != "PlacementRevoked" {
 		t.Errorf("expected reason PlacementRevoked, got %q", cond.Reason)
+	}
+}
+
+// ============================================================================
+// Test: reconcileUnplaced
+// ============================================================================
+
+func TestReconcileUnplaced(t *testing.T) {
+	scheme := newCRTestScheme(t)
+	tests := []struct {
+		name           string
+		scheduler      *sched.Placement
+		wantCondReason string // empty = no condition check
+	}{
+		{
+			name:           "no hosts returned — NoHostsFound condition, error",
+			scheduler:      newMockScheduler([]string{}),
+			wantCondReason: "NoHostsFound",
+		},
+		{
+			name:      "pipeline error — returns error, TargetHost unchanged",
+			scheduler: newErrMockScheduler(errors.New("pipeline error")),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			res := &v1alpha1.Reservation{
+				ObjectMeta: metav1.ObjectMeta{Name: "slot-1"},
+				Spec: v1alpha1.ReservationSpec{
+					Type: v1alpha1.ReservationTypeCommittedResource,
+					CommittedResourceReservation: &v1alpha1.CommittedResourceReservationSpec{
+						ResourceName: "test-flavor",
+						ProjectID:    "test-project",
+					},
+					Resources: map[hv1.ResourceName]resource.Quantity{
+						hv1.ResourceMemory: resource.MustParse("4Gi"),
+						hv1.ResourceCPU:    resource.MustParse("2"),
+					},
+				},
+			}
+			k8sClient := newCRTestClient(scheme, res, newTestFlavorKnowledge(),
+				&hv1.Hypervisor{ObjectMeta: metav1.ObjectMeta{Name: "test-host-1"}})
+
+			reconciler := &CommitmentReservationController{
+				Client:    k8sClient,
+				Scheme:    scheme,
+				Conf:      ReservationControllerConfig{},
+				Scheduler: tt.scheduler,
+			}
+
+			_, err := reconciler.Reconcile(context.Background(), ctrl.Request{
+				NamespacedName: types.NamespacedName{Name: res.Name},
+			})
+			if err == nil {
+				t.Fatal("expected error, got nil")
+			}
+
+			var updated v1alpha1.Reservation
+			if err2 := k8sClient.Get(context.Background(), client.ObjectKey{Name: "slot-1"}, &updated); err2 != nil {
+				t.Fatalf("get: %v", err2)
+			}
+			if updated.Spec.TargetHost != "" {
+				t.Errorf("Spec.TargetHost should stay empty, got %q", updated.Spec.TargetHost)
+			}
+			if tt.wantCondReason != "" {
+				cond := meta.FindStatusCondition(updated.Status.Conditions, v1alpha1.ReservationConditionReady)
+				if cond == nil || cond.Reason != tt.wantCondReason {
+					t.Errorf("expected condition reason %q, got %v", tt.wantCondReason, cond)
+				}
+			}
+		})
 	}
 }
 

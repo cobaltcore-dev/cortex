@@ -6,6 +6,7 @@ package commitments
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"sort"
 	"sync"
 	"time"
@@ -18,6 +19,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"github.com/cobaltcore-dev/cortex/api/v1alpha1"
@@ -27,52 +29,78 @@ import (
 	hv1 "github.com/cobaltcore-dev/openstack-hypervisor-operator/api/v1"
 )
 
-// HostOversubscriptionController reconciles Hypervisor objects to detect and remediate
+// HostReservationController reconciles Hypervisor objects: on VM arrival it runs a
+// host-local allocation pass to annotate matching CR slots, then detects and remediates
 // committed-resource oversubscription.
-type HostOversubscriptionController struct {
+type HostReservationController struct {
 	client.Client
-	Conf    ReservationControllerConfig
-	Monitor *ReservationControllerMonitor
+	Conf     ReservationControllerConfig
+	Monitor  *ReservationControllerMonitor
+	VMSource reservations.VMSource // optional; when non-nil, enables the host-local allocation pass
 
-	// mu protects firstSeen and lastCheck.
-	// firstSeen tracks when a violation was first detected per host, used to enforce
-	// the grace period before evicting a reservation.
-	// lastCheck tracks when a host was last checked, used to rate-limit checks.
-	//
-	// NOTE: intentionally kept in memory rather than persisted to an HV annotation.
+	// mu guards the firstSeen/lastCheck maps — hosts may reconcile in parallel and share these maps
+	// firstSeen tracks when a violation was first detected per host (grace period before eviction)
+	// lastCheck tracks when a host's oversubscription check last ran (eviction rate limit)
+	// Intentionally in memory rather than persisted to an HV annotation.
 	mu        sync.Mutex
 	firstSeen map[string]time.Time
 	lastCheck map[string]time.Time
 }
 
-func (r *HostOversubscriptionController) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-	logger := LoggerFromContext(ctx).WithValues("component", "host-oversubscription", "host", req.Name)
-	r.mu.Lock()
-	defer r.mu.Unlock()
+func (r *HostReservationController) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	logger := LoggerFromContext(ctx).WithValues("component", "host-reservation", "host", req.Name)
 	host := req.Name
 	gracePeriod := r.Conf.OversubscriptionGracePeriod.Duration
 	if gracePeriod == 0 {
 		gracePeriod = 2 * time.Minute
 	}
-	minCheckInterval := r.Conf.OversubscriptionMinCheckInterval.Duration
-	if minCheckInterval == 0 {
-		minCheckInterval = 30 * time.Second
-	}
+	minReconcileInterval := r.Conf.HostLocalAllocationMinReconcileInterval.Duration
 
-	if limited, remaining := r.isRateLimited(host, minCheckInterval); limited {
-		logger.V(1).Info("rate limited", "remaining", remaining)
-		return ctrl.Result{RequeueAfter: remaining}, nil
+	// Rate-limit the reconcile, to compensate too frequent triggers for the same host
+	if minReconcileInterval > 0 {
+		limited, remaining := r.isRateLimited(host, minReconcileInterval)
+		if limited {
+			return ctrl.Result{RequeueAfter: remaining}, nil
+		}
+		r.recordCheck(host)
 	}
-	r.recordCheck(host)
 
 	var hv hv1.Hypervisor
 	if err := r.Get(ctx, req.NamespacedName, &hv); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
+	readyCond := meta.FindStatusCondition(hv.Status.Conditions, hv1.ConditionTypeReady)
+	if readyCond == nil || readyCond.Status != metav1.ConditionTrue {
+		logger.V(1).Info("hypervisor not ready, skipping")
+		return ctrl.Result{}, nil
+	}
+
 	var allReservations v1alpha1.ReservationList
 	if err := r.List(ctx, &allReservations, client.MatchingFields{reservations.IdxReservationByHost: host}); err != nil {
 		return ctrl.Result{}, fmt.Errorf("list reservations for host %s: %w", host, err)
+	}
+
+	if r.Conf.EnableHostLocalAllocationImprovement && r.VMSource != nil {
+		annotated, skipped, coverageBeforePct, coverageAfterPct, err := runHostLocalAnnotationPass(ctx, r.Client, r.VMSource, host, &hv, allReservations.Items, logger)
+		switch {
+		case err != nil:
+			logger.Error(err, "host-local allocation pass failed")
+		case annotated > 0:
+			logger.Info("host-local allocation pass complete",
+				"annotated", annotated, "skipped", skipped,
+				"coverageBefore", fmt.Sprintf("%d%%", coverageBeforePct),
+				"coverageAfter", fmt.Sprintf("%d%%", coverageAfterPct))
+		default:
+			logger.V(1).Info("host-local allocation pass complete", "annotated", annotated, "skipped", skipped)
+		}
+		if annotated > 0 && skipped {
+			return ctrl.Result{RequeueAfter: minReconcileInterval}, nil
+		}
+	}
+
+	if !r.Conf.EnableHostLocalOversubscriptionCheck {
+		return ctrl.Result{}, nil
 	}
 
 	requeue, err := r.checkOversubscription(ctx, host, allReservations.Items, hv, gracePeriod)
@@ -87,7 +115,7 @@ func (r *HostOversubscriptionController) Reconcile(ctx context.Context, req ctrl
 
 // checkOversubscription detects and remediates oversubscription for a single host.
 // Returns a requeue duration if the grace period is still running, 0 if resolved or no data.
-func (r *HostOversubscriptionController) checkOversubscription(
+func (r *HostReservationController) checkOversubscription(
 	ctx context.Context,
 	host string,
 	allReservations []v1alpha1.Reservation,
@@ -95,14 +123,8 @@ func (r *HostOversubscriptionController) checkOversubscription(
 	gracePeriod time.Duration,
 ) (time.Duration, error) {
 
-	logger := LoggerFromContext(ctx).WithValues("component", "host-oversubscription", "host", host)
+	logger := LoggerFromContext(ctx).WithValues("component", "host-reservation", "host", host)
 	az := hv.Labels["topology.kubernetes.io/zone"]
-
-	readyCond := meta.FindStatusCondition(hv.Status.Conditions, hv1.ConditionTypeReady)
-	if readyCond == nil || readyCond.Status != metav1.ConditionTrue {
-		logger.V(1).Info("hypervisor not ready, skipping oversubscription check")
-		return 0, nil
-	}
 
 	violations := computeViolations(allReservations, hv)
 	if violations == nil {
@@ -111,7 +133,7 @@ func (r *HostOversubscriptionController) checkOversubscription(
 	}
 	if len(violations) == 0 {
 		if !r.firstSeenFor(host).IsZero() {
-			logger.Info("host oversubscription resolved")
+			logger.V(1).Info("host oversubscription resolved")
 		}
 		r.clearFirstSeen(host)
 		r.Monitor.ClearHost(host, az)
@@ -130,8 +152,8 @@ func (r *HostOversubscriptionController) checkOversubscription(
 	}
 
 	logger.Info("grace period elapsed, evicting slot", "violations", violations)
-	if !r.Conf.EnableOversubscriptionReservationEviction {
-		logger.Info("eviction disabled — violations detected but eviction skipped (enableOversubscriptionReservationEviction=false)")
+	if !r.Conf.EnableHostLocalOversubscriptionCrReservationEviction {
+		logger.Info("eviction disabled — violations detected but eviction skipped (enableHostLocalOversubscriptionCrReservationEviction=false)")
 		return gracePeriod, nil
 	}
 	target := selectEvictionTarget(ctx, allReservations, violations)
@@ -164,14 +186,16 @@ func (r *HostOversubscriptionController) checkOversubscription(
 	return gracePeriod, nil
 }
 
-func (r *HostOversubscriptionController) updateMonitor(host, az string, violations map[hv1.ResourceName]resource.Quantity) {
+func (r *HostReservationController) updateMonitor(host, az string, violations map[hv1.ResourceName]resource.Quantity) {
 	r.Monitor.ClearHost(host, az)
 	for rn, excess := range violations {
 		r.Monitor.SetOversubscribed(host, az, string(rn), float64(excess.Value()))
 	}
 }
 
-func (r *HostOversubscriptionController) isRateLimited(host string, minInterval time.Duration) (bool, time.Duration) {
+func (r *HostReservationController) isRateLimited(host string, minInterval time.Duration) (bool, time.Duration) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	last := r.lastCheck[host] // safe on nil map — returns zero time
 	if !last.IsZero() {
 		if elapsed := time.Since(last); elapsed < minInterval {
@@ -181,36 +205,40 @@ func (r *HostOversubscriptionController) isRateLimited(host string, minInterval 
 	return false, 0
 }
 
-func (r *HostOversubscriptionController) recordCheck(host string) {
+func (r *HostReservationController) recordCheck(host string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	if r.lastCheck == nil {
 		r.lastCheck = make(map[string]time.Time)
 	}
 	r.lastCheck[host] = time.Now()
 }
 
-func (r *HostOversubscriptionController) firstSeenFor(host string) time.Time {
+func (r *HostReservationController) firstSeenFor(host string) time.Time {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	return r.firstSeen[host] // safe on nil map — returns zero time
 }
 
 // getOrSetFirstSeen returns the first-seen time for the host, setting it to now if not yet recorded.
 // The second return value is true when the entry was just created.
-func (r *HostOversubscriptionController) getOrSetFirstSeen(host string) (time.Time, bool) {
+func (r *HostReservationController) getOrSetFirstSeen(host string) (time.Time, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	if t := r.firstSeen[host]; !t.IsZero() {
 		return t, false
 	}
-	r.resetFirstSeen(host)
-	return r.firstSeen[host], true
-}
-
-func (r *HostOversubscriptionController) clearFirstSeen(host string) {
-	delete(r.firstSeen, host) // safe on nil map
-}
-
-func (r *HostOversubscriptionController) resetFirstSeen(host string) {
 	if r.firstSeen == nil {
 		r.firstSeen = make(map[string]time.Time)
 	}
 	r.firstSeen[host] = time.Now()
+	return r.firstSeen[host], true
+}
+
+func (r *HostReservationController) clearFirstSeen(host string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.firstSeen, host) // safe on nil map
 }
 
 // SetupWithManager wires the controller into the manager.
@@ -218,7 +246,7 @@ func (r *HostOversubscriptionController) resetFirstSeen(host string) {
 // which reservation triggered it.
 // Secondary watch: all Reservations mapped to their host via Status.Host — any reservation
 // type can affect host capacity (failover slots, VM allocations, etc.), so we watch all.
-func (r *HostOversubscriptionController) SetupWithManager(mgr ctrl.Manager, mcl *multicluster.Client) error {
+func (r *HostReservationController) SetupWithManager(mgr ctrl.Manager, mcl *multicluster.Client) error {
 	if err := reservations.IndexReservationByHost(context.Background(), mcl); err != nil {
 		return fmt.Errorf("failed to set up reservation by host index: %w", err)
 	}
@@ -255,11 +283,35 @@ func (r *HostOversubscriptionController) SetupWithManager(mgr ctrl.Manager, mcl 
 	bldr, err = bldr.WatchesMulticluster(
 		&v1alpha1.Reservation{},
 		reservationToHost,
+		reservationHostChangePredicate,
 	)
 	if err != nil {
 		return err
 	}
-	return bldr.Named("host-oversubscription").Complete(r)
+	return bldr.Named("host-reservation").Complete(r)
+}
+
+// reservationHostChangePredicate fires only on Reservation changes that can affect which
+// co-located VM should fill a slot or the host's over-subscription accounting: the slot moving
+// on/off a host (Spec.TargetHost / Status.Host), its requested resources changing, or its
+// allocation being filled/freed (Status.CommittedResourceReservation). Annotation-only and
+// resourceVersion-only updates are dropped, so the host-local pass's own
+// AnnotationCandidateAllocation write does not re-enqueue the host and re-run the AZ scan.
+var reservationHostChangePredicate = predicate.Funcs{
+	CreateFunc:  func(e event.CreateEvent) bool { _, ok := e.Object.(*v1alpha1.Reservation); return ok },
+	DeleteFunc:  func(e event.DeleteEvent) bool { _, ok := e.Object.(*v1alpha1.Reservation); return ok },
+	GenericFunc: func(e event.GenericEvent) bool { _, ok := e.Object.(*v1alpha1.Reservation); return ok },
+	UpdateFunc: func(e event.UpdateEvent) bool {
+		oldRes, ok1 := e.ObjectOld.(*v1alpha1.Reservation)
+		newRes, ok2 := e.ObjectNew.(*v1alpha1.Reservation)
+		if !ok1 || !ok2 {
+			return false
+		}
+		return oldRes.Spec.TargetHost != newRes.Spec.TargetHost ||
+			oldRes.Status.Host != newRes.Status.Host ||
+			!reflect.DeepEqual(oldRes.Spec.Resources, newRes.Spec.Resources) ||
+			!reflect.DeepEqual(oldRes.Status.CommittedResourceReservation, newRes.Status.CommittedResourceReservation)
+	},
 }
 
 // computeViolations returns the per-resource excess (positive quantity) for any resource where
@@ -300,7 +352,7 @@ func selectEvictionTarget(
 	violations map[hv1.ResourceName]resource.Quantity,
 ) *v1alpha1.Reservation {
 
-	logger := LoggerFromContext(ctx).WithValues("component", "host-oversubscription")
+	logger := LoggerFromContext(ctx).WithValues("component", "host-reservation")
 
 	// Sort violated resource names for deterministic comparator iteration.
 	violatedRNs := make([]hv1.ResourceName, 0, len(violations))
@@ -423,7 +475,7 @@ func evictReservation(
 	res *v1alpha1.Reservation,
 ) error {
 
-	logger := LoggerFromContext(ctx).WithValues("component", "host-oversubscription", "reservation", res.Name)
+	logger := LoggerFromContext(ctx).WithValues("component", "host-reservation", "reservation", res.Name)
 
 	freed := capacity.ReservationEffectivelyBlockedCapacity(*res)
 

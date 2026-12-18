@@ -160,13 +160,9 @@ func TestRecordCRAllocation(t *testing.T) {
 		intent         v1alpha1.SchedulingIntent
 		expectedCRSlot string // if non-empty, asserts PlacementCounter cr_slot label
 		expectedFG     string // flavor_group label; defaults to "unknown" if empty
-		// annotateSlot, when non-empty, asserts that the named reservation slot
-		// was annotated with the candidate VM UUID (the #1438 recorder delegates
-		// the confirmed write to the reservation controller via this annotation).
-		annotateSlot string
 	}{
 		{
-			name: "classifies slot_used and annotates reservation (recorder delegates write to reservation controller)",
+			name: "classifies slot_used",
 			objects: []client.Object{
 				flavorKnowledge(),
 				makeCRObject(),
@@ -176,12 +172,10 @@ func TestRecordCRAllocation(t *testing.T) {
 			result:         makeResult(selectedHost, selectedHost),
 			expectedCRSlot: "slot_used",
 			expectedFG:     flavorGroup,
-			annotateSlot:   "slot-1",
 		},
 		{
-			// With status.allocs set, ClassifyPlacement sees remaining=0 → "slot_missed".
-			// The recorder returns early at that point, so no annotation occurs (idempotency maintained via no-op).
-			name: "idempotent: UUID already confirmed in status.allocation — skips early",
+			// status.allocs full → ClassifyPlacement sees remaining=0 → "slot_missed"; counter not asserted.
+			name: "status.allocation full — classified slot_missed",
 			objects: []client.Object{
 				flavorKnowledge(),
 				makeCRObject(),
@@ -189,8 +183,6 @@ func TestRecordCRAllocation(t *testing.T) {
 			},
 			request: makeRequest(instanceUUID, projectID, flavorName),
 			result:  makeResult(selectedHost, selectedHost),
-			// No expectedCRSlot: with status.allocs set, slot appears exhausted (remaining=0),
-			// crOutcome="slot_missed" — counter not checked for this idempotent path.
 		},
 		{
 			name: "PAYG: flavor not in any group",
@@ -282,17 +274,6 @@ func TestRecordCRAllocation(t *testing.T) {
 				if got != 1 {
 					t.Errorf("PlacementCounter[flavor_group=%q, intent=%q, cr_slot=%q] = %.0f, want 1",
 						fg, intent, tt.expectedCRSlot, got)
-				}
-			}
-
-			if tt.annotateSlot != "" {
-				var res v1alpha1.Reservation
-				if err := fakeClient.Get(context.Background(), client.ObjectKey{Name: tt.annotateSlot}, &res); err != nil {
-					t.Fatalf("Get reservation %q: %v", tt.annotateSlot, err)
-				}
-				if got := res.Annotations[v1alpha1.AnnotationCandidateAllocation]; got != instanceUUID {
-					t.Errorf("annotation %q on %q = %q, want %q",
-						v1alpha1.AnnotationCandidateAllocation, tt.annotateSlot, got, instanceUUID)
 				}
 			}
 		})

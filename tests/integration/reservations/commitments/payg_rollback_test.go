@@ -58,8 +58,13 @@ func TestCRLifecycle_PAYGRollback(t *testing.T) {
 	if slots[0].Spec.TargetHost != "host-1" {
 		t.Errorf("phase 1: expected pre-allocated slot on host-1, got %q", slots[0].Spec.TargetHost)
 	}
-	if slots[0].Annotations[v1alpha1.AnnotationCandidateAllocation] != "vm-payg-rollback" {
-		t.Errorf("phase 1: expected annotation %s=vm-payg-rollback, got %q", v1alpha1.AnnotationCandidateAllocation, slots[0].Annotations[v1alpha1.AnnotationCandidateAllocation])
+	// The candidate annotation is a one-shot proposal: the reservation controller clears it after
+	// confirming the VM into Status.Allocation, which is the durable pre-allocation signal.
+	if slots[0].Annotations[v1alpha1.AnnotationCandidateAllocation] != "" {
+		t.Errorf("phase 1: expected candidate annotation cleared after confirmation, got %q", slots[0].Annotations[v1alpha1.AnnotationCandidateAllocation])
+	}
+	if !intgHasConfirmedVM(slots[0], "vm-payg-rollback") {
+		t.Errorf("phase 1: expected vm-payg-rollback confirmed into Status.Allocation")
 	}
 	preAllocatedSlotName := slots[0].Name
 
@@ -114,8 +119,20 @@ func TestCRLifecycle_PAYGRollback(t *testing.T) {
 	if surviving.Spec.TargetHost != "host-1" {
 		t.Errorf("rollback: expected TargetHost host-1, got %q", surviving.Spec.TargetHost)
 	}
-	if surviving.Annotations[v1alpha1.AnnotationCandidateAllocation] != "vm-payg-rollback" {
-		t.Errorf("rollback: expected annotation %s=vm-payg-rollback, got %q", v1alpha1.AnnotationCandidateAllocation, surviving.Annotations[v1alpha1.AnnotationCandidateAllocation])
+	if surviving.Annotations[v1alpha1.AnnotationCandidateAllocation] != "" {
+		t.Errorf("rollback: expected candidate annotation cleared, got %q", surviving.Annotations[v1alpha1.AnnotationCandidateAllocation])
+	}
+	if !intgHasConfirmedVM(surviving, "vm-payg-rollback") {
+		t.Errorf("rollback: expected vm-payg-rollback still confirmed into Status.Allocation")
 	}
 	intgAssertCRCondition(t, env.k8sClient, []string{cr.Name}, metav1.ConditionFalse, v1alpha1.CommittedResourceReasonRejected)
+}
+
+// intgHasConfirmedVM reports whether vmUUID is present in the reservation's confirmed allocation.
+func intgHasConfirmedVM(res v1alpha1.Reservation, vmUUID string) bool {
+	if res.Status.CommittedResourceReservation == nil {
+		return false
+	}
+	_, ok := res.Status.CommittedResourceReservation.Allocation[vmUUID]
+	return ok
 }

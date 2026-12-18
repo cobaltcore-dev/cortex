@@ -132,7 +132,7 @@ func remainingMB(idx map[string]map[string]PAYGCandidate, hvName, vmID string) u
 	return 0
 }
 
-// testCR returns a minimal CommittedResource valid for FromCommittedResource and newPaygReservation.
+// testCR returns a minimal CommittedResource valid for FromCommittedResource and newPaygSizedReservation.
 func testCR() *v1alpha1.CommittedResource {
 	return &v1alpha1.CommittedResource{
 		ObjectMeta: metav1.ObjectMeta{Name: "test-cr"},
@@ -167,9 +167,11 @@ type phaseWant struct {
 	deletedSlots []string
 	// Phase 3: slot names that must still exist after the run.
 	survivingSlots []string
-	// Phase 3: new slot name → expected AnnotationCandidateAllocation VMID.
-	// Key is the expected annotation VMID; value is the expected GenerateName prefix.
+	// Phase 3: new slots expected to be created, keyed by TargetHost.
+	// Value is the expected GenerateName prefix. Use newSlotsSizeMB to also check slot memory.
 	newSlots map[string]string
+	// Phase 3: TargetHost → expected slot memory in MB for new slots (optional, 0 = skip check).
+	newSlotsSizeMB map[string]uint64
 }
 
 // runSlotPhaseTest is the shared runner for all three slot-improvement phase tests.
@@ -233,6 +235,7 @@ func runSlotPhaseTest(
 		partialSlots:                    pSlots,
 		emptySlots:                      eSlots,
 		updatedSlotsAllocationResources: updated,
+		annotator:                       slotAnnotator{k8sClient: k8sClient, logger: logr.Discard()},
 		logger:                          logr.Discard(),
 	}
 
@@ -323,23 +326,29 @@ func runSlotPhaseTest(
 		if err := k8sClient.List(context.Background(), &allRes); err != nil {
 			t.Fatalf("list reservations for new-slot check: %v", err)
 		}
-		// Build map: vmID annotation → GenerateName for new (non-pre-existing) slots.
-		found := make(map[string]string)
+		// Build map: TargetHost → GenerateName for new (non-pre-existing) slots.
+		found := make(map[string]v1alpha1.Reservation)
 		for _, res := range allRes.Items {
 			if preExisting[res.Name] {
 				continue
 			}
-			vmID := res.Annotations[v1alpha1.AnnotationCandidateAllocation]
-			found[vmID] = res.GenerateName
+			found[res.Spec.TargetHost] = res
 		}
-		for wantVMID, wantGenName := range want.newSlots {
-			gotGenName, ok := found[wantVMID]
+		for wantHost, wantGenName := range want.newSlots {
+			gotRes, ok := found[wantHost]
 			if !ok {
-				t.Errorf("expected new slot for vm %q was not created", wantVMID)
+				t.Errorf("expected new slot on host %q was not created", wantHost)
 				continue
 			}
-			if gotGenName != wantGenName {
-				t.Errorf("new slot for vm %q: want GenerateName %q, got %q", wantVMID, wantGenName, gotGenName)
+			if gotRes.GenerateName != wantGenName {
+				t.Errorf("new slot for host %q: want GenerateName %q, got %q", wantHost, wantGenName, gotRes.GenerateName)
+			}
+			if wantMB, check := want.newSlotsSizeMB[wantHost]; check && wantMB != 0 {
+				q := gotRes.Spec.Resources[hv1.ResourceMemory]
+				gotMB := uint64(q.Value()) / (1024 * 1024) //nolint:gosec // memory values won't overflow
+				if gotMB != wantMB {
+					t.Errorf("new slot on host %q: want %d MiB, got %d MiB", wantHost, wantMB, gotMB)
+				}
 			}
 		}
 		if len(found) != len(want.newSlots) {
@@ -505,9 +514,9 @@ func TestRunPhase1FillPartially(t *testing.T) {
 			},
 		},
 		{
-			name: "annotation already holds candidate — no-op patch skipped",
-			// slot-1 has the annotation already set to vm-a; selecting vm-a again must not
-			// count as progress (no updatedSlots entry, no fake-client write).
+			name: "annotation already holds candidate — debit applied, counted as progress",
+			// slot-1 has the annotation already set to vm-a; selecting vm-a again must still
+			// debit the candidate and count the slot as annotated (patched=true).
 			partialSlots: []*v1alpha1.Reservation{
 				func() *v1alpha1.Reservation {
 					r := partialReservation("slot-1", "host-1", "old-vm", 32768, 8192)
@@ -519,8 +528,9 @@ func TestRunPhase1FillPartially(t *testing.T) {
 				paygCandidate("vm-a", "host-1", "large", 32768, 0),
 			},
 			want: phaseWant{
-				annotations:  map[string]string{"slot-1": "vm-a"}, // unchanged
-				updatedSlots: map[string]uint64{},                 // not counted as progress
+				annotations:  map[string]string{"slot-1": "vm-a"},
+				remainingMB:  map[string]uint64{"host-1/vm-a": 8192}, // 32768 - 24576 (gap)
+				updatedSlots: map[string]uint64{"slot-1": 24576},
 			},
 		},
 	}
@@ -533,7 +543,8 @@ func TestRunPhase1FillPartially(t *testing.T) {
 				tc.candidates,
 				nil, // no pre-populated updatedSlotsAllocationResources
 				func(ctx context.Context, p *slotImprovementPass) error {
-					return p.runPhase1FillPartially(ctx)
+					p.runPhase1FillPartially(ctx)
+					return nil
 				},
 				tc.want,
 			)
@@ -678,9 +689,9 @@ func TestRunPhase2FillSameHost(t *testing.T) {
 			},
 		},
 		{
-			name: "annotation already holds candidate — no-op patch skipped",
-			// slot-1 annotation already set to vm-a (stale from a previous improvement pass
-			// that was later evicted). Selecting vm-a again must not be counted as progress.
+			name: "annotation already holds candidate — debit applied, counted as progress",
+			// slot-1 annotation already set to vm-a. Selecting vm-a again must still debit
+			// the candidate and count the slot (patched=true).
 			emptySlots: []*v1alpha1.Reservation{
 				func() *v1alpha1.Reservation {
 					r := emptyReservation("slot-1", "host-1", 32768)
@@ -692,8 +703,9 @@ func TestRunPhase2FillSameHost(t *testing.T) {
 				paygCandidate("vm-a", "host-1", "large", 32768, 0),
 			},
 			want: phaseWant{
-				annotations:  map[string]string{"slot-1": "vm-a"}, // unchanged
-				updatedSlots: map[string]uint64{},                 // not counted as progress
+				annotations:  map[string]string{"slot-1": "vm-a"},
+				remainingMB:  map[string]uint64{"host-1/vm-a": 0}, // fully debited
+				updatedSlots: map[string]uint64{"slot-1": 32768},
 			},
 		},
 		{
@@ -732,7 +744,8 @@ func TestRunPhase2FillSameHost(t *testing.T) {
 				tc.candidates,
 				tc.updatedBefore,
 				func(ctx context.Context, p *slotImprovementPass) error {
-					return p.runPhase2FillSameHost(ctx)
+					p.runPhase2FillSameHost(ctx)
+					return nil
 				},
 				tc.want,
 			)
@@ -793,9 +806,8 @@ func TestRunPhase3GlobalRemapping(t *testing.T) {
 			},
 			want: phaseWant{
 				deletedSlots: []string{"slot-stranded"},
-				// new slot: generateName prefix "commitment-test-commit-uuid-", annotation points to vm-a
-				newSlots:    map[string]string{"vm-a": "commitment-test-commit-uuid-"},
-				remainingMB: map[string]uint64{"live-host/vm-a": 0},
+				newSlots:     map[string]string{"live-host": "commitment-test-commit-uuid-"},
+				remainingMB:  map[string]uint64{"live-host/vm-a": 0},
 			},
 		},
 		{
@@ -810,9 +822,10 @@ func TestRunPhase3GlobalRemapping(t *testing.T) {
 				paygCandidate("vm-medium", "hv-1", "medium", 16384, 0),
 			},
 			want: phaseWant{
-				deletedSlots: []string{"slot-stranded"},
-				newSlots:     map[string]string{"vm-medium": "commitment-test-commit-uuid-"},
-				remainingMB:  map[string]uint64{"hv-1/vm-medium": 0, "hv-1/vm-small": 8192},
+				deletedSlots:   []string{"slot-stranded"},
+				newSlots:       map[string]string{"hv-1": "commitment-test-commit-uuid-"},
+				newSlotsSizeMB: map[string]uint64{"hv-1": 16384}, // fallback picks vm-medium (largest)
+				remainingMB:    map[string]uint64{"hv-1/vm-medium": 0, "hv-1/vm-small": 8192},
 			},
 		},
 		{
@@ -830,7 +843,7 @@ func TestRunPhase3GlobalRemapping(t *testing.T) {
 			want: phaseWant{
 				deletedSlots:   []string{"slot-small"},
 				survivingSlots: []string{"slot-large"},
-				newSlots:       map[string]string{"vm-a": "commitment-test-commit-uuid-"},
+				newSlots:       map[string]string{"live-host": "commitment-test-commit-uuid-"},
 				remainingMB:    map[string]uint64{"live-host/vm-a": 0},
 			},
 		},
@@ -846,9 +859,10 @@ func TestRunPhase3GlobalRemapping(t *testing.T) {
 				paygCandidate("vm-large", "hv-1", "large", 32768, 0),
 			},
 			want: phaseWant{
-				deletedSlots: []string{"slot-stranded"},
-				newSlots:     map[string]string{"vm-medium": "commitment-test-commit-uuid-"},
-				remainingMB:  map[string]uint64{"hv-1/vm-medium": 0, "hv-1/vm-small": 8192, "hv-1/vm-large": 32768},
+				deletedSlots:   []string{"slot-stranded"},
+				newSlots:       map[string]string{"hv-1": "commitment-test-commit-uuid-"},
+				newSlotsSizeMB: map[string]uint64{"hv-1": 16384}, // smallest-fit picks vm-medium (16384 >= 16384)
+				remainingMB:    map[string]uint64{"hv-1/vm-medium": 0, "hv-1/vm-small": 8192, "hv-1/vm-large": 32768},
 			},
 		},
 	}

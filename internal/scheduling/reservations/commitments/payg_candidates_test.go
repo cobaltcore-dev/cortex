@@ -86,7 +86,7 @@ func inactiveInstance(id string) hv1.Instance {
 	return hv1.Instance{ID: id, Name: id, Active: false}
 }
 
-func vmOnHV(uuid, hvName, flavorName string, memMB uint64) reservations.VM { //nolint:unparam
+func vmOnHV(uuid, hvName, flavorName string, memMB uint64) reservations.VM {
 	return reservations.VM{
 		UUID:              uuid,
 		FlavorName:        flavorName,
@@ -275,7 +275,7 @@ func TestFilterPaygCandidates(t *testing.T) {
 		{
 			// large flavor: 32GiB / 16 vCPUs; all 16 cores allocated but only half memory →
 			// RemainingCPUCores = 0 but the VM is still returned (memory not exhausted).
-			// newPaygReservation will cap the slot CPU at RemainingCPUCores (0) if selected.
+			// newPaygSizedReservation will cap the slot CPU at RemainingCPUCores (0) if selected.
 			name: "RemainingCPUCores=0 when all cores allocated; VM still returned because memory remains",
 			hv:   hvWithInstances("host-1", "az-1", activeInstance("vm-a")),
 			vms:  []reservations.VM{vmOnHV("vm-a", "host-1", "large", 32768)},

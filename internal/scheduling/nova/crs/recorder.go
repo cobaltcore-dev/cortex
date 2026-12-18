@@ -47,8 +47,7 @@ func (r *Recorder) resolveFlavorGroup(ctx context.Context, flavorName string) (s
 	return groupName, flavor, nil
 }
 
-// RecordPlacement writes the placed VM UUID into the matching Reservation slot
-// and emits placement metrics. Called after a successful Nova placement.
+// RecordPlacement classifies a successful Nova placement by CR slot outcome and emits a metric.
 func (r *Recorder) RecordPlacement(ctx context.Context, result sched.PlacementResult, intent v1alpha1.SchedulingIntent, request api.ExternalSchedulerRequest) {
 	log := ctrl.LoggerFrom(ctx)
 
@@ -58,7 +57,7 @@ func (r *Recorder) RecordPlacement(ctx context.Context, result sched.PlacementRe
 	selectedHost := *result.TargetHost
 	intentStr := string(intent)
 
-	flavorGroupName, flavorInGroup, err := r.resolveFlavorGroup(ctx, flavorName)
+	flavorGroupName, _, err := r.resolveFlavorGroup(ctx, flavorName)
 	if err != nil {
 		if errors.Is(err, errFlavorNotInGroup) {
 			log.V(1).Info("CR allocation: flavor not in any group, PAYG placement", "flavor", flavorName)
@@ -103,57 +102,6 @@ func (r *Recorder) RecordPlacement(ctx context.Context, result sched.PlacementRe
 	)
 	if r.PlacementCounter != nil {
 		r.PlacementCounter.WithLabelValues(flavorGroupName, intentStr, crOutcome).Inc()
-	}
-
-	if crOutcome != "slot_used" {
-		return
-	}
-
-	slotsOnTarget := evaluator.SlotsForHost(selectedHost, projectID, flavorGroupName)
-
-	for _, slot := range slotsOnTarget {
-		if slot.Status.CommittedResourceReservation != nil {
-			if _, exists := slot.Status.CommittedResourceReservation.Allocation[instanceUUID]; exists {
-				log.V(1).Info("CR allocation: VM UUID already confirmed in reservation, skipping",
-					"instanceUUID", instanceUUID, "reservation", slot.Name)
-				return
-			}
-		}
-	}
-
-	vmMemoryBytes := int64(flavorInGroup.MemoryMB) * 1024 * 1024 //nolint:gosec // flavor memory bounded by specs
-
-	slotName := PickSlot(slotsOnTarget, vmMemoryBytes)
-	if slotName == "" {
-		log.V(1).Info("CR allocation: slot_used but target host has no slot with remaining capacity",
-			"instanceUUID", instanceUUID, "host", selectedHost)
-		return
-	}
-
-	var slot *v1alpha1.Reservation
-	for i := range slotsOnTarget {
-		if slotsOnTarget[i].Name == slotName {
-			slot = &slotsOnTarget[i]
-			break
-		}
-	}
-	if slot == nil {
-		log.V(1).Info("CR allocation: picked slot not found in slotsOnTarget (race?)",
-			"instanceUUID", instanceUUID, "reservation", slotName)
-		return
-	}
-
-	old := slot.DeepCopy()
-	if slot.Annotations == nil {
-		slot.Annotations = make(map[string]string)
-	}
-	slot.Annotations[v1alpha1.AnnotationCandidateAllocation] = instanceUUID
-	if err := r.Patch(ctx, slot, client.MergeFrom(old)); err != nil {
-		log.Error(err, "CR allocation: failed to annotate reservation with candidate VM UUID; controller will confirm via HV CRD",
-			"instanceUUID", instanceUUID, "reservation", slotName)
-	} else {
-		log.V(1).Info("CR allocation: reservation annotated with candidate VM UUID",
-			"instanceUUID", instanceUUID, "reservation", slotName)
 	}
 }
 
