@@ -15,8 +15,8 @@ require (
 	github.com/ory/dockertest v3.3.5+incompatible
 	github.com/prometheus/client_golang v1.25.0
 	github.com/prometheus/client_model v0.6.3
-	github.com/sapcc/go-api-declarations v1.25.1
-	github.com/sapcc/go-bits v0.0.0-20261210170130-49c6c2318063
+	github.com/sapcc/go-api-declarations v1.26.0
+	github.com/sapcc/go-bits v0.0.0-20261217094930-27aad442566d
 	go.uber.org/zap v1.28.0
 	go.xyrillian.de/gg v1.22.0
 	golang.org/x/sync v0.25.0
