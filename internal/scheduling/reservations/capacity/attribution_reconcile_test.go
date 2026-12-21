@@ -57,10 +57,17 @@ func TestReconcileAZ_WritesAttributed(t *testing.T) {
 	small := compute.FlavorInGroup{Name: groupName + "-small", MemoryMB: memMB, VCPUs: 2}
 	groupData := compute.FlavorGroupFeature{SmallestFlavor: small, Flavors: []compute.FlavorInGroup{small}}
 	hvByName := map[string]hv1.Hypervisor{"host-1": *hv}
+	groups := map[string]compute.FlavorGroupFeature{groupName: groupData}
 
-	ctrl.reconcileAZ(context.Background(), az,
-		map[string]compute.FlavorGroupFeature{groupName: groupData},
-		hvByName, map[string]map[string]int64{}, nil, nil, map[vmUsageKey]vmUsage{})
+	// available/occupied are built once by reconcileAll; construct them here from the fixtures.
+	available := availableByHost(hvByName, []v1alpha1.Reservation{*committed})
+	occupied := mergeOccupied(
+		runningByGroupHost(vmSource.vms, groups),
+		committedUnusedByGroupHost([]v1alpha1.Reservation{*committed}, groups),
+	)
+
+	ctrl.reconcileAZ(context.Background(), az, groups,
+		hvByName, map[string]map[string]int64{}, nil, nil, map[vmUsageKey]vmUsage{}, available, occupied)
 
 	var crd v1alpha1.FlavorGroupCapacity
 	if err := fakeClient.Get(context.Background(), types.NamespacedName{Name: crdNameFor(groupName, az)}, &crd); err != nil {

@@ -257,8 +257,25 @@ func (c *Reconciler) reconcileAll(ctx context.Context) error {
 
 	usageByKey := c.computeVMUsage(ctx, flavorGroups, hvList.Items)
 
+	// New-model inputs (docs/03-reservations-and-inventory/07-capacity-reporting.md):
+	// available(h) = total − failover, and occupied = running + committed-unused per (group, host).
+	// Computed once per cycle, then split per AZ.
+	var reservationList v1alpha1.ReservationList
+	if err := c.client.List(ctx, &reservationList); err != nil {
+		logger.Error(err, "failed to list reservations for attribution")
+	}
+	available := availableByHost(hvByName, reservationList.Items)
+	var vms []reservations.VM
+	if c.vmSource != nil {
+		vms, _ = c.vmSource.ListVMsOnHypervisors(ctx, &hvList, true)
+	}
+	occupied := mergeOccupied(
+		runningByGroupHost(vms, flavorGroups),
+		committedUnusedByGroupHost(reservationList.Items, flavorGroups),
+	)
+
 	for _, az := range azs {
-		c.reconcileAZ(ctx, az, flavorGroups, hvByName, blockedByReservations, committedByGroupAZ, failoverByGroupAZ, usageByKey)
+		c.reconcileAZ(ctx, az, flavorGroups, hvByName, blockedByReservations, committedByGroupAZ, failoverByGroupAZ, usageByKey, available, occupied)
 	}
 
 	logger.Info("capacity reconcile cycle completed",
@@ -527,6 +544,8 @@ func (c *Reconciler) reconcileAZ(
 	committedByGroupAZ map[vmUsageKey]map[string]int64,
 	failoverByGroupAZ map[vmUsageKey]map[string]int64,
 	usageByKey map[vmUsageKey]vmUsage,
+	available map[string]HostState,
+	occupied map[string]map[string]map[string]int64,
 ) {
 
 	logger := LoggerFromContext(ctx)
@@ -596,27 +615,8 @@ func (c *Reconciler) reconcileAZ(
 		}
 	}
 
-	// New model (docs/03-reservations-and-inventory/07-capacity-reporting.md): one disjoint
-	// per-host split of available(h) = total − failover, with running + committed-unused pinned
-	// per group as occupied (the capacity ≥ usage floor). Computed here during the transition;
-	// hoist to reconcileAll once the legacy split above is removed.
-	var reservationList v1alpha1.ReservationList
-	if err := c.client.List(ctx, &reservationList); err != nil {
-		logger.Error(err, "failed to list reservations for attribution", "az", az)
-	}
-	available := availableByHost(hvByName, reservationList.Items)
-	var vms []reservations.VM
-	if c.vmSource != nil {
-		hvs := make([]hv1.Hypervisor, 0, len(hvByName))
-		for _, hv := range hvByName {
-			hvs = append(hvs, hv)
-		}
-		vms, _ = c.vmSource.ListVMsOnHypervisors(ctx, &hv1.HypervisorList{Items: hvs}, true)
-	}
-	occupied := mergeOccupied(
-		runningByGroupHost(vms, flavorGroups),
-		committedUnusedByGroupHost(reservationList.Items, flavorGroups),
-	)
+	// Attribution inputs (available, occupied) are computed once per cycle in reconcileAll and
+	// passed in; here we split them across this AZ's groups (doc 07).
 	attributionInputs := make([]GroupInput, 0, len(results))
 	for _, r := range results {
 		if !r.allFresh {
