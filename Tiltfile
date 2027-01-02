@@ -113,7 +113,7 @@ helm_repo(
 # we need to deploy it before the bundles. If you don't need the webhooks locally,
 # you can disable them in the values.yaml and skip deploying certmanager.
 cache_dir = '.tilt/cert-manager'
-cert_manager_version = 'v1.19.3'
+cert_manager_version = 'v1.22.0'
 if not os.path.exists(cache_dir):
     local('mkdir -p ' + cache_dir)
 if not os.path.exists(cache_dir + '/cert-manager-' + cert_manager_version + '.yaml'):
